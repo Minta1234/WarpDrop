@@ -1,0 +1,14 @@
+{
+  "appId": "app.warpdrop.transfer",
+  "appName": "WarpDrop",
+  "webDir": "public",
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "https"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 0
+    }
+  }
+}

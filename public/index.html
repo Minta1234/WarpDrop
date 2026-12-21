@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f6f4">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="WarpDrop">
+  <title>WarpDrop</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/vendor/qr/qrcode.js"></script>
+  <script src="/vendor/qr/jsQR.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12"/>
+            <path d="m7 10 5 5 5-5"/>
+            <path d="M5 20h14"/>
+          </svg>
+        </span>
+        <span class="brand-name">WarpDrop</span>
+      </a>
+
+      <div class="topbar-right">
+        <button id="themeBtn" class="btn-icon" type="button" title="Toggle theme" aria-label="Toggle theme">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+
+        <button id="deviceNameBtn" class="chip chip-btn" type="button" title="Rename this device">
+          <span id="deviceIconSlot" class="chip-icon"></span>
+          <span id="deviceNameLabel">Device</span>
+        </button>
+
+        <div id="connBadge" class="chip status-chip status-wait">
+          <span class="status-dot"></span>
+          <span id="connText">Connecting</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Layout -->
+    <main class="layout">
+      <!-- Left: Connect -->
+      <section class="panel connect-panel">
+        <div class="panel-head">
+          <h2>Connect Device</h2>
+          <div class="tabs" role="tablist" aria-label="Code format">
+            <button id="tabQr" class="tab active" type="button" role="tab" aria-selected="true">QR Code</button>
+            <button id="tabCircle" class="tab" type="button" role="tab" aria-selected="false">CircleCode</button>
+          </div>
+        </div>
+
+        <div id="circleSubRow" class="sub-row hidden">
+          <span class="label-sm">Style</span>
+          <div class="mini-tabs">
+            <button id="styleLoncle" class="mini-tab active" type="button">LonCle</button>
+            <button id="styleCircle" class="mini-tab" type="button">Circle</button>
+          </div>
+          <button id="togglePayloadBtn" class="link-btn" type="button">Short ID</button>
+        </div>
+
+        <div class="code-stage">
+          <div id="qrWrap" class="code-box">
+            <canvas id="qrCanvas" width="440" height="440" aria-label="QR Code to connect"></canvas>
+          </div>
+          <div id="circleWrap" class="code-box code-circle hidden">
+            <canvas id="circleCodeCanvas" width="480" height="480" aria-label="CircleCode to connect"></canvas>
+          </div>
+
+          <div class="room-bar">
+            <div class="room-meta">
+              <span class="label-sm">Room</span>
+              <code id="roomCodeDisplay" class="room-code">------</code>
+            </div>
+            <div class="room-btns">
+              <button id="copyRoomBtn" class="btn btn-quiet btn-sm" type="button">Copy</button>
+              <button id="newRoomBtn" class="btn btn-quiet btn-sm" type="button">New</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <button id="openScannerBtn" class="btn btn-solid btn-block" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/>
+              <path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/>
+              <line x1="7" x2="17" y1="12" y2="12"/>
+            </svg>
+            <span>Scan QR / CircleCode</span>
+          </button>
+
+          <button id="copyLinkBtn" class="btn btn-outline btn-block" type="button">Copy Room Link</button>
+        </div>
+
+        <form id="joinForm" class="join-row" autocomplete="off">
+          <input
+            id="joinInput"
+            type="text"
+            maxlength="120"
+            placeholder="Enter 6-char room code or URL..."
+            aria-label="Room code"
+          >
+          <button class="btn btn-outline" type="submit">Join</button>
+        </form>
+
+        <div id="networkNote" class="note-box hidden">
+          <span class="label-sm" id="networkLabel">LAN (Same Wi-Fi)</span>
+          <a id="lanLink" href="#" target="_blank" rel="noopener"></a>
+        </div>
+
+        <!-- Connected Peers -->
+        <div class="divider"></div>
+        <div class="section-row">
+          <span class="label-sm">Connected (<span id="peerCount">0</span>)</span>
+          <label class="check-row">
+            <input id="autoDownloadToggle" type="checkbox">
+            <span>Auto-download</span>
+          </label>
+        </div>
+        <div id="peersList" class="peers-list">
+          <div class="empty-inline">No other devices in this room</div>
+        </div>
+      </section>
+
+      <!-- Right: Transfer -->
+      <section class="panel transfer-panel">
+        <div class="panel-head">
+          <h2>Send Files &amp; Text</h2>
+          <span id="routeModeLabel" class="mono-sm">WebRTC / Relay</span>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <input id="fileInput" type="file" multiple hidden>
+          <input id="cameraInput" type="file" accept="image/*" capture="environment" multiple hidden>
+
+          <div class="drop-copy">
+            <strong>Drop files here</strong>
+            <span>Photos, videos, PDFs, ZIPs, and any file type • Ctrl+V to paste images</span>
+          </div>
+
+          <div class="drop-actions">
+            <button id="cameraBtn" class="btn btn-solid" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/>
+                <circle cx="12" cy="13" r="3"/>
+              </svg>
+              <span>Take Photo</span>
+            </button>
+            <button id="pickFilesBtn" class="btn btn-outline" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" x2="12" y1="3" y2="15"/>
+              </svg>
+              <span>Choose Files</span>
+            </button>
+          </div>
+        </div>
+
+        <form id="textForm" class="text-box">
+          <textarea
+            id="textInput"
+            rows="2"
+            placeholder="Type text or a link to send... (Enter to send)"
+          ></textarea>
+          <div class="text-bar">
+            <button id="pasteClipBtn" class="btn btn-quiet btn-sm" type="button">Paste Clipboard</button>
+            <button class="btn btn-outline btn-sm" type="submit">Send Text</button>
+          </div>
+        </form>
+
+        <div class="divider"></div>
+
+        <div class="section-row">
+          <span class="label-sm">Transfers (<span id="feedCount">0</span>)</span>
+          <div class="row-actions">
+            <button id="saveAllBtn" class="btn btn-quiet btn-sm hidden" type="button">Save All</button>
+            <button id="clearFeedBtn" class="btn btn-quiet btn-sm hidden" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div id="feedList" class="feed-list">
+          <div class="empty-inline empty-tall">No transfers yet</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Scanner Modal (Dual QR + CircleCode) -->
+  <div id="scannerModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="scannerTitle">
+    <div class="modal-backdrop" id="scannerBackdrop"></div>
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="scannerTitle">Scan QR / CircleCode</h3>
+        <button id="closeScannerBtn" class="btn btn-quiet btn-sm" type="button">Close</button>
+      </div>
+      <div class="scanner-view">
+        <video id="scannerVideo" autoplay playsinline muted></video>
+        <div class="scanner-frame" aria-hidden="true"></div>
+        <div id="scannerStatus" class="scanner-caption">Opening camera...</div>
+      </div>
+      <div class="scanner-bar">
+        <button id="torchBtn" class="btn btn-outline btn-sm hidden" type="button">Flash</button>
+        <button id="flipCamBtn" class="btn btn-outline btn-sm" type="button">Switch Camera</button>
+        <label class="btn btn-solid btn-sm file-trigger">
+          <span>Scan from Photo</span>
+          <input id="scanImageInput" type="file" accept="image/*" capture="environment" hidden>
+        </label>
+      </div>
+      <p id="scannerHint" class="scanner-hint hidden"></p>
+    </div>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div id="lightboxModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="lightboxBackdrop"></div>
+    <div class="modal-box modal-wide">
+      <div class="modal-head">
+        <h3 id="lightboxTitle" class="truncate">Image</h3>
+        <div class="row-actions">
+          <a id="lightboxDownload" class="btn btn-solid btn-sm" download>Save</a>
+          <button id="closeLightboxBtn" class="btn btn-quiet btn-sm" type="button">Close</button>
+        </div>
+      </div>
+      <div class="lightbox-frame">
+        <img id="lightboxImg" alt="Preview">
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

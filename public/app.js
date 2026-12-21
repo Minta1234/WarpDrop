@@ -1,0 +1,1539 @@
+import {
+  buildModel,
+  renderToCanvas,
+  scanImageData
+} from '/vendor/circlecode/index.js';
+
+// ---------------------------------------------------------------------------
+// Constants & State
+// ---------------------------------------------------------------------------
+const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const CHUNK_SIZE = 64 * 1024;
+const DC_HIGH_WATER = 2 * 1024 * 1024;
+const DC_LOW_WATER = 512 * 1024;
+const RELAY_WAIT_MS = 3500;
+
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' }
+];
+
+const SVG_DESKTOP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>';
+const SVG_MOBILE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2"/><line x1="12" x2="12.01" y1="18" y2="18"/></svg>';
+
+const state = {
+  room: '',
+  peerId: null,
+  ws: null,
+  wsConnected: false,
+  reconnectTimer: null,
+  deviceName: loadDeviceName(),
+  deviceType: isMobileDevice() ? 'mobile' : 'desktop',
+  codeType: localStorage.getItem('wd_code_type') || 'qr', // 'qr' | 'circle'
+  circleStyle: localStorage.getItem('wd_circle_style') || 'loncle',
+  payloadMode: localStorage.getItem('wd_payload_mode') || 'short',
+  autoDownload: localStorage.getItem('wd_auto_download') === 'true',
+  theme: localStorage.getItem('wd_theme') || 'light',
+  peers: new Map(),
+  transfers: new Map(),
+  feedOrder: [],
+  sendQueue: [],
+  sending: false,
+  scanStream: null,
+  scanTimer: null,
+  scanBusy: false,
+  facingMode: 'environment',
+  torchOn: false,
+  barcodeDetector: null,
+  apiBaseUrl: '' // populated for LAN URL when on localhost
+};
+
+// ---------------------------------------------------------------------------
+// DOM Refs
+// ---------------------------------------------------------------------------
+const el = {
+  themeBtn: document.getElementById('themeBtn'),
+  deviceNameBtn: document.getElementById('deviceNameBtn'),
+  deviceIconSlot: document.getElementById('deviceIconSlot'),
+  deviceNameLabel: document.getElementById('deviceNameLabel'),
+  connBadge: document.getElementById('connBadge'),
+  connText: document.getElementById('connText'),
+  tabQr: document.getElementById('tabQr'),
+  tabCircle: document.getElementById('tabCircle'),
+  circleSubRow: document.getElementById('circleSubRow'),
+  styleLoncle: document.getElementById('styleLoncle'),
+  styleCircle: document.getElementById('styleCircle'),
+  togglePayloadBtn: document.getElementById('togglePayloadBtn'),
+  qrWrap: document.getElementById('qrWrap'),
+  qrCanvas: document.getElementById('qrCanvas'),
+  circleWrap: document.getElementById('circleWrap'),
+  circleCanvas: document.getElementById('circleCodeCanvas'),
+  roomCodeDisplay: document.getElementById('roomCodeDisplay'),
+  copyRoomBtn: document.getElementById('copyRoomBtn'),
+  newRoomBtn: document.getElementById('newRoomBtn'),
+  openScannerBtn: document.getElementById('openScannerBtn'),
+  copyLinkBtn: document.getElementById('copyLinkBtn'),
+  joinForm: document.getElementById('joinForm'),
+  joinInput: document.getElementById('joinInput'),
+  networkNote: document.getElementById('networkNote'),
+  networkLabel: document.getElementById('networkLabel'),
+  lanLink: document.getElementById('lanLink'),
+  peerCount: document.getElementById('peerCount'),
+  peersList: document.getElementById('peersList'),
+  autoDownloadToggle: document.getElementById('autoDownloadToggle'),
+  routeModeLabel: document.getElementById('routeModeLabel'),
+  dropzone: document.getElementById('dropzone'),
+  fileInput: document.getElementById('fileInput'),
+  cameraInput: document.getElementById('cameraInput'),
+  cameraBtn: document.getElementById('cameraBtn'),
+  pickFilesBtn: document.getElementById('pickFilesBtn'),
+  textForm: document.getElementById('textForm'),
+  textInput: document.getElementById('textInput'),
+  pasteClipBtn: document.getElementById('pasteClipBtn'),
+  feedCount: document.getElementById('feedCount'),
+  feedList: document.getElementById('feedList'),
+  saveAllBtn: document.getElementById('saveAllBtn'),
+  clearFeedBtn: document.getElementById('clearFeedBtn'),
+  scannerModal: document.getElementById('scannerModal'),
+  scannerBackdrop: document.getElementById('scannerBackdrop'),
+  closeScannerBtn: document.getElementById('closeScannerBtn'),
+  scannerVideo: document.getElementById('scannerVideo'),
+  scannerStatus: document.getElementById('scannerStatus'),
+  scannerHint: document.getElementById('scannerHint'),
+  torchBtn: document.getElementById('torchBtn'),
+  flipCamBtn: document.getElementById('flipCamBtn'),
+  scanImageInput: document.getElementById('scanImageInput'),
+  lightboxModal: document.getElementById('lightboxModal'),
+  lightboxBackdrop: document.getElementById('lightboxBackdrop'),
+  lightboxTitle: document.getElementById('lightboxTitle'),
+  lightboxDownload: document.getElementById('lightboxDownload'),
+  lightboxImg: document.getElementById('lightboxImg'),
+  closeLightboxBtn: document.getElementById('closeLightboxBtn'),
+  toast: document.getElementById('toast')
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function isMobileDevice() {
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+}
+
+function loadDeviceName() {
+  const saved = localStorage.getItem('wd_device_name');
+  if (saved) return saved;
+  if (/iPhone/i.test(navigator.userAgent)) return 'iPhone';
+  if (/iPad/i.test(navigator.userAgent)) return 'iPad';
+  if (/Android/i.test(navigator.userAgent)) return 'Android';
+  if (/Mac/i.test(navigator.userAgent)) return 'Mac';
+  if (/Windows/i.test(navigator.userAgent)) return 'Windows PC';
+  return 'Device';
+}
+
+function generateRoomCode(len = 6) {
+  const arr = new Uint8Array(len);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => ROOM_CHARS[b % ROOM_CHARS.length]).join('');
+}
+
+function parseRoomFromInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (s.toUpperCase().startsWith('WD:')) {
+    const code = s.slice(3).toUpperCase().replace(/[^A-Z2-9]/g, '');
+    return code.length >= 4 && code.length <= 12 ? code : null;
+  }
+  const joinMatch = s.match(/\/join\/([A-Za-z0-9]+)/i);
+  if (joinMatch) {
+    const code = joinMatch[1].toUpperCase().replace(/[^A-Z2-9]/g, '');
+    return code.length >= 4 && code.length <= 12 ? code : null;
+  }
+  try {
+    const u = new URL(s);
+    const qRoom = u.searchParams.get('room');
+    if (qRoom) {
+      const code = qRoom.toUpperCase().replace(/[^A-Z2-9]/g, '');
+      return code.length >= 4 && code.length <= 12 ? code : null;
+    }
+  } catch {
+    // not a URL
+  }
+  const clean = s.toUpperCase().replace(/[^A-Z2-9]/g, '');
+  return clean.length >= 4 && clean.length <= 12 ? clean : null;
+}
+
+function getInitialRoom() {
+  const match = location.pathname.match(/\/join\/([A-Za-z0-9]+)/i);
+  if (match) return parseRoomFromInput(match[1]);
+  const params = new URLSearchParams(location.search);
+  const q = params.get('room');
+  if (q) return parseRoomFromInput(q);
+  const saved = sessionStorage.getItem('wd_room');
+  if (saved) return parseRoomFromInput(saved);
+  return generateRoomCode(6);
+}
+
+function getRoomUrl(room = state.room) {
+  const base = state.apiBaseUrl || location.origin;
+  return `${base}/join/${room}`;
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const val = bytes / Math.pow(1024, i);
+  return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[i]}`;
+}
+
+function formatSpeed(bps) {
+  if (!bps || !isFinite(bps) || bps <= 0) return '';
+  return `${formatBytes(bps)}/s`;
+}
+
+function fileExtBadge(name = '', mime = '') {
+  const ext = name.includes('.') ? name.split('.').pop().slice(0, 4) : '';
+  if (ext) return ext;
+  if (mime.startsWith('image/')) return 'IMG';
+  if (mime.startsWith('video/')) return 'VID';
+  if (mime.startsWith('audio/')) return 'AUD';
+  return 'FILE';
+}
+
+function escapeHtml(s) {
+  return String(s || '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[c]));
+}
+
+let toastTimer = null;
+function showToast(msg, ms = 2500) {
+  el.toast.textContent = msg;
+  el.toast.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.toast.classList.add('hidden'), ms);
+}
+
+function applyTheme(theme) {
+  state.theme = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', state.theme);
+  localStorage.setItem('wd_theme', state.theme);
+}
+
+function updateConnectionBadge() {
+  el.connBadge.classList.remove('status-wait', 'status-ok', 'status-p2p', 'status-offline');
+  if (!state.wsConnected) {
+    el.connBadge.classList.add('status-offline');
+    el.connText.textContent = 'Disconnected';
+    return;
+  }
+  const peers = Array.from(state.peers.values());
+  const p2pCount = peers.filter((p) => p.dc && p.dc.readyState === 'open').length;
+  if (p2pCount > 0) {
+    el.connBadge.classList.add('status-p2p');
+    el.connText.textContent = `P2P (${p2pCount})`;
+  } else if (peers.length > 0) {
+    el.connBadge.classList.add('status-ok');
+    el.connText.textContent = `Relay (${peers.length})`;
+  } else {
+    el.connBadge.classList.add('status-wait');
+    el.connText.textContent = 'Waiting';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// QR Code & CircleCode Rendering
+// ---------------------------------------------------------------------------
+function renderQRCode() {
+  if (!state.room || typeof window.qrcode !== 'function') return;
+  const qr = window.qrcode(0, 'M');
+  qr.addData(getRoomUrl(state.room));
+  qr.make();
+
+  const canvas = el.qrCanvas;
+  const ctx = canvas.getContext('2d');
+  const size = canvas.width;
+  const count = qr.getModuleCount();
+  const quiet = 3;
+  const total = count + quiet * 2;
+  const cell = Math.floor(size / total);
+  const offset = Math.floor((size - cell * count) / 2);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#141413';
+
+  for (let r = 0; r < count; r++) {
+    for (let c = 0; c < count; c++) {
+      if (qr.isDark(r, c)) {
+        ctx.fillRect(offset + c * cell, offset + r * cell, cell, cell);
+      }
+    }
+  }
+}
+
+function renderCircleCode() {
+  if (!state.room) return;
+  const payload = state.payloadMode === 'url'
+    ? getRoomUrl(state.room)
+    : `WD:${state.room}`;
+  const rings = state.payloadMode === 'url' ? 8 : 6;
+  const model = buildModel(payload, { rings, density: 0.35 });
+  const ctx = el.circleCanvas.getContext('2d');
+
+  renderToCanvas(model, ctx, el.circleCanvas.width, {
+    style: state.circleStyle,
+    dark: '#141413',
+    light: '#e4e4df',
+    bg: '#ffffff',
+    center: { text: 'WD' },
+    centerBg: '#141413'
+  });
+
+  el.styleLoncle.classList.toggle('active', state.circleStyle === 'loncle');
+  el.styleCircle.classList.toggle('active', state.circleStyle === 'circle');
+  el.togglePayloadBtn.textContent = state.payloadMode === 'url' ? 'Full URL' : 'Short ID';
+}
+
+function renderCodeDisplay() {
+  el.roomCodeDisplay.textContent = state.room || '------';
+  const isQr = state.codeType === 'qr';
+  el.tabQr.classList.toggle('active', isQr);
+  el.tabQr.setAttribute('aria-selected', String(isQr));
+  el.tabCircle.classList.toggle('active', !isQr);
+  el.tabCircle.setAttribute('aria-selected', String(!isQr));
+  el.qrWrap.classList.toggle('hidden', !isQr);
+  el.circleWrap.classList.toggle('hidden', isQr);
+  el.circleSubRow.classList.toggle('hidden', isQr);
+
+  if (isQr) {
+    renderQRCode();
+  } else {
+    renderCircleCode();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Dual Scanner (QR Code + CircleCode)
+// ---------------------------------------------------------------------------
+function initBarcodeDetector() {
+  if (state.barcodeDetector !== null) return state.barcodeDetector;
+  if ('BarcodeDetector' in window) {
+    try {
+      state.barcodeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      return state.barcodeDetector;
+    } catch {
+      state.barcodeDetector = false;
+    }
+  } else {
+    state.barcodeDetector = false;
+  }
+  return state.barcodeDetector;
+}
+
+function handleDecodedText(text, sourceLabel) {
+  const room = parseRoomFromInput(text);
+  if (!room) {
+    el.scannerStatus.textContent = `Scanned "${String(text).slice(0, 28)}" (not a WarpDrop room)`;
+    return false;
+  }
+  if (navigator.vibrate) navigator.vibrate([50, 30, 50]);
+  closeScanner();
+  switchRoom(room, true);
+  showToast(`Joined room ${room} (${sourceLabel})`);
+  return true;
+}
+
+async function decodeCanvasBoth(canvas, ctx) {
+  const w = canvas.width;
+  const h = canvas.height;
+  const imgData = ctx.getImageData(0, 0, w, h);
+
+  // 1) Native hardware QR detector (fastest on Chrome/Android)
+  const detector = initBarcodeDetector();
+  if (detector) {
+    try {
+      const codes = await detector.detect(canvas);
+      if (codes && codes.length > 0 && codes[0].rawValue) {
+        return { text: codes[0].rawValue, type: 'QR' };
+      }
+    } catch {
+      // fall through to jsQR
+    }
+  }
+
+  // 2) Pure JS QR decoder (works on Safari/iOS/Firefox/all browsers)
+  if (typeof window.jsQR === 'function') {
+    const qr = window.jsQR(imgData.data, w, h, { inversionAttempts: 'attemptBoth' });
+    if (qr && qr.data) {
+      return { text: qr.data, type: 'QR' };
+    }
+  }
+
+  // 3) CircleCode decoder (center square 480x480 for crisp arc detection)
+  try {
+    const side = Math.min(w, h);
+    const sq = document.createElement('canvas');
+    sq.width = 480;
+    sq.height = 480;
+    const sqCtx = sq.getContext('2d', { willReadFrequently: true });
+    sqCtx.drawImage(canvas, (w - side) / 2, (h - side) / 2, side, side, 0, 0, 480, 480);
+    const sqData = sqCtx.getImageData(0, 0, 480, 480);
+    const cc = scanImageData(sqData, { aggressive: true, perspective: true });
+    if (cc && cc.ok && cc.text) {
+      return { text: cc.text, type: 'CircleCode' };
+    }
+  } catch {
+    // ignore frame error
+  }
+
+  return null;
+}
+
+async function openScanner() {
+  el.scannerModal.classList.remove('hidden');
+  el.scannerStatus.textContent = 'Opening camera...';
+  el.scannerHint.classList.add('hidden');
+  el.torchBtn.classList.add('hidden');
+
+  stopScanner();
+
+  if (window.isSecureContext === false) {
+    el.scannerStatus.textContent = 'Live camera is blocked on HTTP';
+    el.scannerHint.textContent = 'Open via HTTPS (Cloudflare / Tunnel) or use "Scan from Photo" above.';
+    el.scannerHint.classList.remove('hidden');
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    el.scannerStatus.textContent = 'Camera is not supported in this browser';
+    el.scannerHint.textContent = 'Use "Scan from Photo" instead.';
+    el.scannerHint.classList.remove('hidden');
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: state.facingMode },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      },
+      audio: false
+    });
+    state.scanStream = stream;
+    el.scannerVideo.srcObject = stream;
+    await el.scannerVideo.play();
+    el.scannerStatus.textContent = 'Point camera at a QR Code or CircleCode';
+
+    const track = stream.getVideoTracks()[0];
+    const caps = track && typeof track.getCapabilities === 'function' ? track.getCapabilities() : {};
+    if (caps.torch) el.torchBtn.classList.remove('hidden');
+
+    const work = document.createElement('canvas');
+    const workCtx = work.getContext('2d', { willReadFrequently: true });
+    let tickCount = 0;
+
+    state.scanTimer = setInterval(async () => {
+      if (state.scanBusy || !el.scannerVideo.videoWidth) return;
+      state.scanBusy = true;
+      try {
+        const vw = el.scannerVideo.videoWidth;
+        const vh = el.scannerVideo.videoHeight;
+        const maxSide = 640;
+        const scale = Math.min(1, maxSide / Math.max(vw, vh));
+        work.width = Math.round(vw * scale);
+        work.height = Math.round(vh * scale);
+        workCtx.drawImage(el.scannerVideo, 0, 0, work.width, work.height);
+
+        // Run QR every tick; CircleCode every 2nd tick to keep mobile smooth
+        const imgData = workCtx.getImageData(0, 0, work.width, work.height);
+        const detector = initBarcodeDetector();
+        if (detector) {
+          try {
+            const codes = await detector.detect(work);
+            if (codes && codes.length > 0 && codes[0].rawValue) {
+              if (handleDecodedText(codes[0].rawValue, 'QR')) return;
+            }
+          } catch {
+            // fallback
+          }
+        }
+        if (typeof window.jsQR === 'function') {
+          const qr = window.jsQR(imgData.data, work.width, work.height, { inversionAttempts: 'attemptBoth' });
+          if (qr && qr.data) {
+            if (handleDecodedText(qr.data, 'QR')) return;
+          }
+        }
+        if (tickCount % 2 === 0) {
+          const side = Math.min(vw, vh);
+          const sq = document.createElement('canvas');
+          sq.width = 480;
+          sq.height = 480;
+          const sqCtx = sq.getContext('2d', { willReadFrequently: true });
+          sqCtx.drawImage(el.scannerVideo, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, 480, 480);
+          const sqData = sqCtx.getImageData(0, 0, 480, 480);
+          const cc = scanImageData(sqData, { aggressive: true, perspective: true });
+          if (cc && cc.ok && cc.text) {
+            if (handleDecodedText(cc.text, 'CircleCode')) return;
+          }
+        }
+        tickCount++;
+      } catch {
+        // continue scanning
+      } finally {
+        state.scanBusy = false;
+      }
+    }, 140);
+  } catch (err) {
+    el.scannerStatus.textContent = 'Unable to open camera';
+    el.scannerHint.textContent = `${err.message || err} — You can use "Scan from Photo" instead.`;
+    el.scannerHint.classList.remove('hidden');
+  }
+}
+
+function stopScanner() {
+  if (state.scanTimer) {
+    clearInterval(state.scanTimer);
+    state.scanTimer = null;
+  }
+  if (state.scanStream) {
+    state.scanStream.getTracks().forEach((t) => t.stop());
+    state.scanStream = null;
+  }
+  el.scannerVideo.srcObject = null;
+  state.scanBusy = false;
+  state.torchOn = false;
+}
+
+function closeScanner() {
+  stopScanner();
+  el.scannerModal.classList.add('hidden');
+}
+
+async function scanUploadedImage(file) {
+  if (!file) return;
+  el.scannerStatus.textContent = 'Scanning photo...';
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+
+    const maxDim = 1024;
+    let w = img.naturalWidth;
+    let h = img.naturalHeight;
+    if (Math.max(w, h) > maxDim) {
+      const s = maxDim / Math.max(w, h);
+      w = Math.round(w * s);
+      h = Math.round(h * s);
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0, w, h);
+
+    const decoded = await decodeCanvasBoth(canvas, ctx);
+    if (decoded) {
+      handleDecodedText(decoded.text, decoded.type);
+    } else {
+      el.scannerStatus.textContent = 'No QR Code or CircleCode found in this image';
+      showToast('No code found — try a clearer, closer photo');
+    }
+  } catch (err) {
+    el.scannerStatus.textContent = `Could not read image: ${err.message || err}`;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket Signaling + WebRTC P2P + Binary Relay Fallback
+// ---------------------------------------------------------------------------
+function connectWS() {
+  clearTimeout(state.reconnectTimer);
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  // Room query param supports Cloudflare Durable Objects routing directly by room
+  const wsUrl = `${proto}//${location.host}/ws?room=${encodeURIComponent(state.room)}`;
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = 'arraybuffer';
+  state.ws = ws;
+
+  ws.addEventListener('open', () => {
+    state.wsConnected = true;
+    updateConnectionBadge();
+    sendWs({
+      type: 'join',
+      room: state.room,
+      deviceName: state.deviceName,
+      deviceType: state.deviceType
+    });
+  });
+
+  ws.addEventListener('close', () => {
+    state.wsConnected = false;
+    updateConnectionBadge();
+    state.reconnectTimer = setTimeout(connectWS, 1800);
+  });
+
+  ws.addEventListener('message', (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      handleRelayBinary(event.data);
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    handleWsMessage(msg);
+  });
+}
+
+function sendWs(payload) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(payload));
+  }
+}
+
+function handleWsMessage(msg) {
+  switch (msg.type) {
+    case 'joined': {
+      state.peerId = msg.peerId;
+      for (const p of state.peers.values()) cleanupPeer(p);
+      state.peers.clear();
+      for (const peerInfo of msg.peers || []) {
+        addPeer(peerInfo, true);
+      }
+      renderPeers();
+      updateConnectionBadge();
+      break;
+    }
+    case 'peer-joined': {
+      addPeer(msg.peer, false);
+      showToast(`${msg.peer.name} connected`);
+      renderPeers();
+      updateConnectionBadge();
+      break;
+    }
+    case 'peer-left': {
+      const p = state.peers.get(msg.peerId);
+      if (p) {
+        showToast(`${p.name} left the room`);
+        cleanupPeer(p);
+        state.peers.delete(msg.peerId);
+        renderPeers();
+        updateConnectionBadge();
+      }
+      break;
+    }
+    case 'signal':
+      handleSignal(msg.from, msg.data);
+      break;
+    case 'relay-msg':
+      handleControlMessage(msg.from, msg.data);
+      break;
+    case 'error':
+      showToast(msg.message || 'Connection error');
+      break;
+  }
+}
+
+function addPeer(info, isInitiator) {
+  const existing = state.peers.get(info.id);
+  if (existing) cleanupPeer(existing);
+
+  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const entry = {
+    id: info.id,
+    name: info.name || 'Device',
+    deviceType: info.deviceType || 'desktop',
+    pc,
+    dc: null,
+    transport: 'connecting',
+    pendingIce: [],
+    incomingChunks: new Map(),
+    relayTimer: null
+  };
+
+  entry.relayTimer = setTimeout(() => {
+    if (entry.transport === 'connecting') {
+      entry.transport = 'relay';
+      renderPeers();
+      updateConnectionBadge();
+    }
+  }, RELAY_WAIT_MS);
+
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      sendWs({ type: 'signal', target: entry.id, data: { candidate: ev.candidate } });
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected' && entry.dc && entry.dc.readyState === 'open') {
+      entry.transport = 'p2p';
+      renderPeers();
+      updateConnectionBadge();
+    } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      if (state.peers.has(entry.id)) {
+        entry.transport = 'relay';
+        renderPeers();
+        updateConnectionBadge();
+      }
+    }
+  };
+
+  if (isInitiator) {
+    const dc = pc.createDataChannel('warpdrop', { ordered: true });
+    attachDataChannel(entry, dc);
+    pc.createOffer()
+      .then((offer) => pc.setLocalDescription(offer))
+      .then(() => {
+        sendWs({ type: 'signal', target: entry.id, data: { sdp: pc.localDescription } });
+      })
+      .catch(() => {
+        entry.transport = 'relay';
+        renderPeers();
+      });
+  } else {
+    pc.ondatachannel = (ev) => {
+      attachDataChannel(entry, ev.channel);
+    };
+  }
+
+  state.peers.set(info.id, entry);
+}
+
+function attachDataChannel(entry, dc) {
+  dc.binaryType = 'arraybuffer';
+  dc.bufferedAmountLowThreshold = DC_LOW_WATER;
+  entry.dc = dc;
+
+  dc.onopen = () => {
+    clearTimeout(entry.relayTimer);
+    entry.transport = 'p2p';
+    renderPeers();
+    updateConnectionBadge();
+  };
+
+  dc.onclose = () => {
+    if (state.peers.has(entry.id)) {
+      entry.transport = 'relay';
+      renderPeers();
+      updateConnectionBadge();
+    }
+  };
+
+  dc.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) {
+      handlePeerBinaryChunk(entry.id, ev.data);
+    } else if (typeof ev.data === 'string') {
+      try {
+        handleControlMessage(entry.id, JSON.parse(ev.data));
+      } catch {
+        // ignore
+      }
+    }
+  };
+}
+
+async function handleSignal(fromId, data) {
+  const entry = state.peers.get(fromId);
+  if (!entry) return;
+  const pc = entry.pc;
+
+  try {
+    if (data.sdp) {
+      await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      while (entry.pendingIce.length) {
+        const c = entry.pendingIce.shift();
+        await pc.addIceCandidate(c).catch(() => {});
+      }
+      if (data.sdp.type === 'offer') {
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sendWs({ type: 'signal', target: fromId, data: { sdp: pc.localDescription } });
+      }
+    } else if (data.candidate) {
+      const candidate = new RTCIceCandidate(data.candidate);
+      if (pc.remoteDescription) {
+        await pc.addIceCandidate(candidate).catch(() => {});
+      } else {
+        entry.pendingIce.push(candidate);
+      }
+    }
+  } catch {
+    entry.transport = 'relay';
+    renderPeers();
+  }
+}
+
+function cleanupPeer(entry) {
+  clearTimeout(entry.relayTimer);
+  try { entry.dc && entry.dc.close(); } catch {}
+  try { entry.pc && entry.pc.close(); } catch {}
+}
+
+function isP2POpen(entry) {
+  return entry.dc && entry.dc.readyState === 'open';
+}
+
+function sendControl(entry, msg) {
+  if (isP2POpen(entry)) {
+    entry.dc.send(JSON.stringify(msg));
+  } else {
+    sendWs({ type: 'relay-msg', target: entry.id, data: msg });
+  }
+}
+
+function encodeBinaryPacket(transferId, chunkBuffer) {
+  const idBytes = new TextEncoder().encode(transferId);
+  const out = new Uint8Array(1 + idBytes.length + chunkBuffer.byteLength);
+  out[0] = idBytes.length;
+  out.set(idBytes, 1);
+  out.set(new Uint8Array(chunkBuffer), 1 + idBytes.length);
+  return out.buffer;
+}
+
+function decodeBinaryPacket(arrayBuffer) {
+  const view = new Uint8Array(arrayBuffer);
+  if (view.length < 1) return null;
+  const idLen = view[0];
+  if (view.length < 1 + idLen) return null;
+  const id = new TextDecoder().decode(view.subarray(1, 1 + idLen));
+  return { id, chunk: view.subarray(1 + idLen) };
+}
+
+function sendRelayBinary(targetPeerId, transferId, chunkBuffer) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  const header = new TextEncoder().encode(JSON.stringify({ to: targetPeerId, id: transferId }));
+  const out = new Uint8Array(2 + header.length + chunkBuffer.byteLength);
+  out[0] = (header.length >> 8) & 0xff;
+  out[1] = header.length & 0xff;
+  out.set(header, 2);
+  out.set(new Uint8Array(chunkBuffer), 2 + header.length);
+  state.ws.send(out.buffer);
+}
+
+function handleRelayBinary(arrayBuffer) {
+  const view = new Uint8Array(arrayBuffer);
+  if (view.length < 2) return;
+  const headerLen = (view[0] << 8) | view[1];
+  if (view.length < 2 + headerLen) return;
+  let header;
+  try {
+    header = JSON.parse(new TextDecoder().decode(view.subarray(2, 2 + headerLen)));
+  } catch {
+    return;
+  }
+  receiveFileChunk(header.from, header.id, view.subarray(2 + headerLen));
+}
+
+function handlePeerBinaryChunk(fromId, arrayBuffer) {
+  const decoded = decodeBinaryPacket(arrayBuffer);
+  if (decoded) receiveFileChunk(fromId, decoded.id, decoded.chunk);
+}
+
+// ---------------------------------------------------------------------------
+// File & Text Transfer
+// ---------------------------------------------------------------------------
+function enqueueFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (state.peers.size === 0) {
+    showToast('No other devices connected in this room');
+    return;
+  }
+  for (const file of files) state.sendQueue.push(file);
+  processSendQueue();
+}
+
+async function processSendQueue() {
+  if (state.sending) return;
+  state.sending = true;
+  while (state.sendQueue.length > 0) {
+    await sendFileToAllPeers(state.sendQueue.shift());
+  }
+  state.sending = false;
+}
+
+function waitForDcDrain(dc) {
+  return new Promise((resolve) => {
+    if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= DC_HIGH_WATER) {
+      resolve();
+      return;
+    }
+    const onLow = () => {
+      dc.removeEventListener('bufferedamountlow', onLow);
+      resolve();
+    };
+    dc.addEventListener('bufferedamountlow', onLow);
+    setTimeout(() => {
+      dc.removeEventListener('bufferedamountlow', onLow);
+      resolve();
+    }, 150);
+  });
+}
+
+async function sendFileToAllPeers(file) {
+  const peers = Array.from(state.peers.values());
+  if (!peers.length) return;
+
+  const transferId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const isImage = file.type.startsWith('image/');
+  const startTime = performance.now();
+
+  const item = {
+    id: transferId,
+    direction: 'sent',
+    kind: 'file',
+    name: file.name,
+    size: file.size,
+    mime: file.type || 'application/octet-stream',
+    progress: 0,
+    speedBps: 0,
+    status: 'sending',
+    url: isImage ? URL.createObjectURL(file) : null,
+    peerName: peers.map((p) => p.name).join(', '),
+    transport: peers.every(isP2POpen) ? 'P2P' : 'Relay'
+  };
+  addFeedItem(item);
+
+  for (const p of peers) {
+    sendControl(p, {
+      type: 'file-start',
+      id: transferId,
+      name: file.name,
+      size: file.size,
+      mime: item.mime
+    });
+  }
+
+  let offset = 0;
+  let lastUiUpdate = 0;
+
+  while (offset < file.size) {
+    const slice = file.slice(offset, offset + CHUNK_SIZE);
+    const buf = await slice.arrayBuffer();
+
+    for (const p of peers) {
+      if (isP2POpen(p)) {
+        await waitForDcDrain(p.dc);
+        p.dc.send(encodeBinaryPacket(transferId, buf));
+      } else {
+        sendRelayBinary(p.id, transferId, buf);
+      }
+    }
+
+    offset += buf.byteLength;
+    const now = performance.now();
+    if (now - lastUiUpdate > 60 || offset >= file.size) {
+      const elapsedSec = Math.max(0.001, (now - startTime) / 1000);
+      item.progress = file.size > 0 ? Math.min(100, (offset / file.size) * 100) : 100;
+      item.speedBps = offset / elapsedSec;
+      updateFeedItem(item);
+      lastUiUpdate = now;
+    }
+  }
+
+  for (const p of peers) {
+    sendControl(p, { type: 'file-end', id: transferId });
+  }
+
+  item.progress = 100;
+  item.status = 'done';
+  updateFeedItem(item);
+}
+
+function sendText(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return;
+  const peers = Array.from(state.peers.values());
+  if (!peers.length) {
+    showToast('No other devices connected in this room');
+    return;
+  }
+  const id = `txt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  for (const p of peers) {
+    sendControl(p, { type: 'text', id, text: clean, sender: state.deviceName });
+  }
+  addFeedItem({
+    id,
+    direction: 'sent',
+    kind: 'text',
+    text: clean,
+    peerName: peers.map((p) => p.name).join(', '),
+    status: 'done',
+    transport: peers.every(isP2POpen) ? 'P2P' : 'Relay'
+  });
+}
+
+function handleControlMessage(fromId, msg) {
+  const peer = state.peers.get(fromId);
+  if (!msg || !msg.type) return;
+
+  if (msg.type === 'text') {
+    addFeedItem({
+      id: msg.id || `txt-${Date.now()}`,
+      direction: 'received',
+      kind: 'text',
+      text: msg.text || '',
+      peerName: (peer && peer.name) || msg.sender || 'Peer',
+      status: 'done',
+      transport: peer && isP2POpen(peer) ? 'P2P' : 'Relay'
+    });
+    showToast(`Message from ${(peer && peer.name) || 'peer'}`);
+    return;
+  }
+
+  if (msg.type === 'file-start' && peer) {
+    peer.incomingChunks.set(msg.id, {
+      meta: msg,
+      parts: [],
+      received: 0,
+      startTime: performance.now(),
+      lastUiUpdate: 0
+    });
+    addFeedItem({
+      id: msg.id,
+      direction: 'received',
+      kind: 'file',
+      name: msg.name || 'file',
+      size: msg.size || 0,
+      mime: msg.mime || 'application/octet-stream',
+      progress: 0,
+      speedBps: 0,
+      status: 'receiving',
+      url: null,
+      peerName: peer.name,
+      transport: isP2POpen(peer) ? 'P2P' : 'Relay'
+    });
+    return;
+  }
+
+  if (msg.type === 'file-end' && peer) {
+    finalizeIncomingFile(peer, msg.id);
+  }
+}
+
+function receiveFileChunk(fromId, transferId, chunkUint8) {
+  const peer = state.peers.get(fromId);
+  if (!peer) return;
+  const incoming = peer.incomingChunks.get(transferId);
+  if (!incoming) return;
+
+  incoming.parts.push(new Uint8Array(chunkUint8));
+  incoming.received += chunkUint8.byteLength;
+
+  const item = state.transfers.get(transferId);
+  const now = performance.now();
+  if (item && (now - incoming.lastUiUpdate > 60 || incoming.received >= incoming.meta.size)) {
+    const elapsedSec = Math.max(0.001, (now - incoming.startTime) / 1000);
+    item.progress = incoming.meta.size > 0
+      ? Math.min(100, (incoming.received / incoming.meta.size) * 100)
+      : 100;
+    item.speedBps = incoming.received / elapsedSec;
+    updateFeedItem(item);
+    incoming.lastUiUpdate = now;
+  }
+}
+
+function finalizeIncomingFile(peer, transferId) {
+  const incoming = peer.incomingChunks.get(transferId);
+  if (!incoming) return;
+  peer.incomingChunks.delete(transferId);
+
+  const blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const item = state.transfers.get(transferId);
+  if (!item) return;
+
+  const elapsedSec = Math.max(0.001, (performance.now() - incoming.startTime) / 1000);
+  item.url = url;
+  item.progress = 100;
+  item.speedBps = incoming.received / elapsedSec;
+  item.status = 'done';
+  updateFeedItem(item);
+  showToast(`Received ${item.name}`);
+
+  if (state.autoDownload) {
+    triggerDownload(url, item.name);
+  }
+}
+
+function triggerDownload(url, filename) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'download';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// ---------------------------------------------------------------------------
+// UI Rendering
+// ---------------------------------------------------------------------------
+function renderPeers() {
+  const peers = Array.from(state.peers.values());
+  el.peerCount.textContent = peers.length;
+  if (!peers.length) {
+    el.peersList.innerHTML = '<div class="empty-inline">No other devices in this room</div>';
+    return;
+  }
+
+  el.peersList.innerHTML = '';
+  for (const p of peers) {
+    const row = document.createElement('div');
+    row.className = 'peer-item';
+
+    const left = document.createElement('div');
+    left.className = 'peer-left';
+    left.innerHTML = `${p.deviceType === 'mobile' ? SVG_MOBILE : SVG_DESKTOP}<span class="peer-name"></span>`;
+    left.querySelector('.peer-name').textContent = p.name;
+
+    const badge = document.createElement('span');
+    badge.className = `badge badge-${p.transport}`;
+    badge.textContent = p.transport === 'p2p' ? 'P2P' : p.transport === 'relay' ? 'Relay' : '...';
+
+    row.append(left, badge);
+    el.peersList.appendChild(row);
+  }
+}
+
+function addFeedItem(item) {
+  state.transfers.set(item.id, item);
+  state.feedOrder.unshift(item.id);
+  const empty = el.feedList.querySelector('.empty-inline');
+  if (empty) empty.remove();
+  el.feedList.prepend(buildFeedNode(item));
+  updateFeedControls();
+}
+
+function updateFeedItem(item) {
+  const existing = document.getElementById(`feed-${item.id}`);
+  if (!existing) return;
+  existing.replaceWith(buildFeedNode(item));
+  updateFeedControls();
+}
+
+function updateFeedControls() {
+  el.feedCount.textContent = state.feedOrder.length;
+  const hasAny = state.feedOrder.length > 0;
+  const hasReceivedFiles = Array.from(state.transfers.values()).some(
+    (t) => t.kind === 'file' && t.direction === 'received' && t.status === 'done' && t.url
+  );
+  el.clearFeedBtn.classList.toggle('hidden', !hasAny);
+  el.saveAllBtn.classList.toggle('hidden', !hasReceivedFiles);
+}
+
+function buildFeedNode(item) {
+  const card = document.createElement('div');
+  card.id = `feed-${item.id}`;
+  card.className = `feed-item ${item.direction}`;
+
+  if (item.kind === 'text') {
+    const top = document.createElement('div');
+    top.className = 'feed-top';
+
+    const info = document.createElement('div');
+    info.className = 'feed-info';
+    info.innerHTML = `<div class="feed-name">${item.direction === 'received' ? 'Received text' : 'Sent text'}</div><div class="feed-sub">${escapeHtml(item.peerName)} • ${item.transport}</div>`;
+
+    const btns = document.createElement('div');
+    btns.className = 'feed-btns';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn btn-outline btn-sm';
+    copyBtn.textContent = 'Copy';
+    copyBtn.onclick = () => copyText(item.text, 'Copied to clipboard');
+    btns.appendChild(copyBtn);
+    top.append(info, btns);
+
+    const body = document.createElement('div');
+    body.className = 'feed-text';
+    if (/^https?:\/\/\S+$/i.test(item.text.trim())) {
+      const a = document.createElement('a');
+      a.href = item.text.trim();
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      a.textContent = item.text.trim();
+      body.appendChild(a);
+    } else {
+      body.textContent = item.text;
+    }
+
+    card.append(top, body);
+    return card;
+  }
+
+  const top = document.createElement('div');
+  top.className = 'feed-top';
+  const isImage = item.mime && item.mime.startsWith('image/');
+
+  if (isImage && item.url) {
+    const img = document.createElement('img');
+    img.src = item.url;
+    img.alt = item.name;
+    img.className = 'feed-thumb';
+    img.onclick = () => openLightbox(item.url, item.name);
+    top.appendChild(img);
+  } else {
+    const ext = document.createElement('div');
+    ext.className = 'feed-ext';
+    ext.textContent = fileExtBadge(item.name, item.mime);
+    top.appendChild(ext);
+  }
+
+  const info = document.createElement('div');
+  info.className = 'feed-info';
+  const name = document.createElement('div');
+  name.className = 'feed-name';
+  name.textContent = item.name;
+
+  const sub = document.createElement('div');
+  sub.className = 'feed-sub';
+  const speedText = item.speedBps ? ` • ${formatSpeed(item.speedBps)}` : '';
+  const statusText = item.status === 'done'
+    ? (item.direction === 'received' ? 'Received' : 'Sent')
+    : `${Math.round(item.progress)}%`;
+  sub.textContent = `${formatBytes(item.size)} • ${statusText}${speedText} • ${item.transport}`;
+  info.append(name, sub);
+
+  const btns = document.createElement('div');
+  btns.className = 'feed-btns';
+  if (item.status === 'done' && item.url) {
+    if (isImage) {
+      const viewBtn = document.createElement('button');
+      viewBtn.type = 'button';
+      viewBtn.className = 'btn btn-outline btn-sm';
+      viewBtn.textContent = 'View';
+      viewBtn.onclick = () => openLightbox(item.url, item.name);
+      btns.appendChild(viewBtn);
+    }
+    const dl = document.createElement('a');
+    dl.href = item.url;
+    dl.download = item.name;
+    dl.className = 'btn btn-solid btn-sm';
+    dl.textContent = 'Save';
+    btns.appendChild(dl);
+  }
+
+  top.append(info, btns);
+  card.appendChild(top);
+
+  if (item.status !== 'done') {
+    const bar = document.createElement('div');
+    bar.className = 'progress';
+    const fill = document.createElement('div');
+    fill.className = 'progress-fill';
+    fill.style.width = `${Math.max(2, Math.min(100, item.progress))}%`;
+    bar.appendChild(fill);
+    card.appendChild(bar);
+  }
+
+  return card;
+}
+
+function openLightbox(url, name) {
+  el.lightboxImg.src = url;
+  el.lightboxTitle.textContent = name;
+  el.lightboxDownload.href = url;
+  el.lightboxDownload.download = name;
+  el.lightboxModal.classList.remove('hidden');
+}
+
+function closeLightbox() {
+  el.lightboxModal.classList.add('hidden');
+}
+
+async function copyText(text, successMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(successMsg);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast(successMsg);
+  }
+}
+
+function switchRoom(newRoom, pushUrl = true) {
+  const clean = parseRoomFromInput(newRoom);
+  if (!clean) {
+    showToast('Room code must be 4–12 characters');
+    return;
+  }
+  const changed = clean !== state.room;
+  state.room = clean;
+  sessionStorage.setItem('wd_room', clean);
+  if (pushUrl) history.replaceState(null, '', `/join/${clean}`);
+  renderCodeDisplay();
+  loadServerInfo();
+
+  if (changed && state.ws) {
+    try { state.ws.close(); } catch {}
+    connectWS();
+  } else if (state.wsConnected) {
+    sendWs({
+      type: 'join',
+      room: state.room,
+      deviceName: state.deviceName,
+      deviceType: state.deviceType
+    });
+  }
+}
+
+async function loadServerInfo() {
+  try {
+    const res = await fetch('/api/info');
+    if (!res.ok) return;
+    const data = await res.json();
+    const isLocalHost = ['localhost', '127.0.0.1'].includes(location.hostname);
+
+    if (data.mode === 'cloudflare') {
+      el.routeModeLabel.textContent = 'Cloudflare / WebRTC';
+      state.apiBaseUrl = '';
+      el.networkNote.classList.add('hidden');
+      return;
+    }
+
+    el.routeModeLabel.textContent = 'LAN / WebRTC';
+    if (isLocalHost && data.localIps && data.localIps.length > 0) {
+      const ip = data.localIps[0].address;
+      state.apiBaseUrl = `http://${ip}:${data.port}`;
+      const url = getRoomUrl(state.room);
+      el.networkLabel.textContent = 'LAN (Same Wi-Fi)';
+      el.lanLink.href = url;
+      el.lanLink.textContent = url;
+      el.networkNote.classList.remove('hidden');
+      renderCodeDisplay();
+    } else {
+      state.apiBaseUrl = '';
+      el.networkNote.classList.add('hidden');
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------
+function initEvents() {
+  applyTheme(state.theme);
+  el.deviceIconSlot.innerHTML = state.deviceType === 'mobile' ? SVG_MOBILE : SVG_DESKTOP;
+  el.deviceNameLabel.textContent = state.deviceName;
+  el.autoDownloadToggle.checked = state.autoDownload;
+
+  el.themeBtn.addEventListener('click', () => {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  el.deviceNameBtn.addEventListener('click', () => {
+    const next = prompt('Rename this device:', state.deviceName);
+    if (!next || !next.trim()) return;
+    state.deviceName = next.trim().slice(0, 32);
+    localStorage.setItem('wd_device_name', state.deviceName);
+    el.deviceNameLabel.textContent = state.deviceName;
+    if (state.wsConnected) {
+      sendWs({
+        type: 'join',
+        room: state.room,
+        deviceName: state.deviceName,
+        deviceType: state.deviceType
+      });
+    }
+  });
+
+  el.autoDownloadToggle.addEventListener('change', () => {
+    state.autoDownload = el.autoDownloadToggle.checked;
+    localStorage.setItem('wd_auto_download', String(state.autoDownload));
+  });
+
+  // Code type tabs (QR / CircleCode)
+  el.tabQr.addEventListener('click', () => {
+    state.codeType = 'qr';
+    localStorage.setItem('wd_code_type', 'qr');
+    renderCodeDisplay();
+  });
+  el.tabCircle.addEventListener('click', () => {
+    state.codeType = 'circle';
+    localStorage.setItem('wd_code_type', 'circle');
+    renderCodeDisplay();
+  });
+
+  el.styleLoncle.addEventListener('click', () => {
+    state.circleStyle = 'loncle';
+    localStorage.setItem('wd_circle_style', 'loncle');
+    renderCircleCode();
+  });
+  el.styleCircle.addEventListener('click', () => {
+    state.circleStyle = 'circle';
+    localStorage.setItem('wd_circle_style', 'circle');
+    renderCircleCode();
+  });
+  el.togglePayloadBtn.addEventListener('click', () => {
+    state.payloadMode = state.payloadMode === 'short' ? 'url' : 'short';
+    localStorage.setItem('wd_payload_mode', state.payloadMode);
+    renderCircleCode();
+  });
+
+  el.copyRoomBtn.addEventListener('click', () => copyText(state.room, `Copied room ${state.room}`));
+  el.copyLinkBtn.addEventListener('click', () => copyText(getRoomUrl(), 'Room link copied'));
+  el.newRoomBtn.addEventListener('click', () => {
+    switchRoom(generateRoomCode(6), true);
+    showToast(`Created room ${state.room}`);
+  });
+
+  el.joinForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const room = parseRoomFromInput(el.joinInput.value);
+    if (!room) {
+      showToast('Invalid room code');
+      return;
+    }
+    el.joinInput.value = '';
+    switchRoom(room, true);
+    showToast(`Joined room ${room}`);
+  });
+
+  // Scanner
+  el.openScannerBtn.addEventListener('click', openScanner);
+  el.closeScannerBtn.addEventListener('click', closeScanner);
+  el.scannerBackdrop.addEventListener('click', closeScanner);
+  el.flipCamBtn.addEventListener('click', () => {
+    state.facingMode = state.facingMode === 'environment' ? 'user' : 'environment';
+    openScanner();
+  });
+  el.torchBtn.addEventListener('click', async () => {
+    if (!state.scanStream) return;
+    const track = state.scanStream.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      state.torchOn = !state.torchOn;
+      await track.applyConstraints({ advanced: [{ torch: state.torchOn }] });
+    } catch {
+      // unsupported
+    }
+  });
+  el.scanImageInput.addEventListener('change', (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) scanUploadedImage(f);
+    e.target.value = '';
+  });
+
+  // Lightbox
+  el.closeLightboxBtn.addEventListener('click', closeLightbox);
+  el.lightboxBackdrop.addEventListener('click', closeLightbox);
+
+  // Pickers
+  el.pickFilesBtn.addEventListener('click', () => el.fileInput.click());
+  el.cameraBtn.addEventListener('click', () => el.cameraInput.click());
+  el.fileInput.addEventListener('change', (e) => { enqueueFiles(e.target.files); e.target.value = ''; });
+  el.cameraInput.addEventListener('change', (e) => { enqueueFiles(e.target.files); e.target.value = ''; });
+
+  // Drag & drop
+  ['dragenter', 'dragover'].forEach((evt) => {
+    el.dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      el.dropzone.classList.add('dragover');
+    });
+  });
+  ['dragleave', 'drop'].forEach((evt) => {
+    el.dropzone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      el.dropzone.classList.remove('dragover');
+    });
+  });
+  el.dropzone.addEventListener('drop', (e) => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      enqueueFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Paste image/files
+  window.addEventListener('paste', (e) => {
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    const files = [];
+    for (const item of items) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      enqueueFiles(files);
+      showToast(`Pasted ${files.length} file(s)`);
+    }
+  });
+
+  // Text form
+  el.textForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendText(el.textInput.value);
+    el.textInput.value = '';
+  });
+  el.textInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendText(el.textInput.value);
+      el.textInput.value = '';
+    }
+  });
+  el.pasteClipBtn.addEventListener('click', async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (txt) {
+        el.textInput.value = txt;
+        el.textInput.focus();
+      }
+    } catch {
+      showToast('Unable to read clipboard');
+    }
+  });
+
+  // Feed actions
+  el.saveAllBtn.addEventListener('click', () => {
+    const files = Array.from(state.transfers.values()).filter(
+      (t) => t.kind === 'file' && t.direction === 'received' && t.status === 'done' && t.url
+    );
+    files.forEach((f, idx) => setTimeout(() => triggerDownload(f.url, f.name), idx * 180));
+  });
+  el.clearFeedBtn.addEventListener('click', () => {
+    for (const t of state.transfers.values()) {
+      if (t.url) URL.revokeObjectURL(t.url);
+    }
+    state.transfers.clear();
+    state.feedOrder = [];
+    el.feedList.innerHTML = '<div class="empty-inline empty-tall">No transfers yet</div>';
+    updateFeedControls();
+  });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+state.room = getInitialRoom();
+sessionStorage.setItem('wd_room', state.room);
+initEvents();
+renderCodeDisplay();
+loadServerInfo();
+connectWS();

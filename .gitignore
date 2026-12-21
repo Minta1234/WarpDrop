@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist-desktop/
+dist-mobile/
+dist/
+build/
+
+# Capacitor generated native projects (generated automatically in CI)
+android/
+ios/
+
+# Cloudflare Wrangler
+.wrangler/
+
+# Environment & secrets
+.env
+.env.*
+*.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
