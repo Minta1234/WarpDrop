@@ -1816,12 +1816,44 @@ function initEvents() {
   }
 
   if (window.warpdropDesktop && window.warpdropDesktop.onUpdateAvailable) {
+    let busyUpdating = false;
     window.warpdropDesktop.onUpdateAvailable((info) => {
       if (!info || !info.hasUpdate || !el.updateBtn) return;
+      const label = info.isPortable ? 'Portable' : 'Install';
       el.updateBtn.textContent = `Update v${info.latestVersion}`;
+      el.updateBtn.title = `Download & ${label} WarpDrop v${info.latestVersion}`;
       el.updateBtn.classList.remove('hidden');
-      el.updateBtn.onclick = () => window.warpdropDesktop.openExternal(info.downloadUrl || info.releaseUrl);
+      el.updateBtn.onclick = async () => {
+        if (busyUpdating) return;
+        if (info.canAutoInstall && window.warpdropDesktop.downloadAndInstallUpdate) {
+          busyUpdating = true;
+          el.updateBtn.disabled = true;
+          el.updateBtn.textContent = 'Downloading 0%';
+          const res = await window.warpdropDesktop.downloadAndInstallUpdate(info.downloadUrl);
+          if (!res || !res.ok) {
+            busyUpdating = false;
+            el.updateBtn.disabled = false;
+            el.updateBtn.textContent = `Update v${info.latestVersion}`;
+            showToast('Download failed — opening release page');
+            window.warpdropDesktop.openExternal(info.releaseUrl || info.downloadUrl);
+          }
+        } else {
+          window.warpdropDesktop.openExternal(info.downloadUrl || info.releaseUrl);
+        }
+      };
       showToast(`New version available: v${info.latestVersion}`, 4000);
+    });
+  }
+
+  if (window.warpdropDesktop && window.warpdropDesktop.onUpdateProgress) {
+    window.warpdropDesktop.onUpdateProgress((p) => {
+      if (!el.updateBtn || !p) return;
+      if (p.state === 'downloading') {
+        el.updateBtn.textContent = `Downloading ${p.percent}%`;
+      } else if (p.state === 'installing') {
+        el.updateBtn.textContent = 'Installing...';
+        showToast('Update downloaded — launching now...');
+      }
     });
   }
 }

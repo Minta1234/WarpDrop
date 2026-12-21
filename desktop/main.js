@@ -414,19 +414,40 @@ async function checkForUpdates() {
     const currentVersion = app.getVersion();
     const hasUpdate = latestVersion && compareVersions(latestVersion, currentVersion) > 0;
 
+    const isPortable = Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
     let downloadUrl = release.html_url || 'https://github.com/Minta1234/WarpDrop/releases/latest';
+    let assetName = '';
     const assets = Array.isArray(release.assets) ? release.assets : [];
     if (process.platform === 'win32') {
-      const winAsset = assets.find((a) => /\.exe$/i.test(a.name));
-      if (winAsset && winAsset.browser_download_url) downloadUrl = winAsset.browser_download_url;
+      const preferred = isPortable
+        ? assets.find((a) => /-portable\.exe$/i.test(a.name))
+        : assets.find((a) => /-setup\.exe$/i.test(a.name));
+      const fallback = assets.find((a) => /\.exe$/i.test(a.name));
+      const winAsset = preferred || fallback;
+      if (winAsset && winAsset.browser_download_url) {
+        downloadUrl = winAsset.browser_download_url;
+        assetName = winAsset.name || '';
+      }
     } else if (process.platform === 'darwin') {
       const archKey = process.arch === 'arm64' ? 'arm64' : 'x64';
       const macAsset = assets.find((a) => new RegExp(`${archKey}.*\\.dmg$`, 'i').test(a.name))
         || assets.find((a) => /\.dmg$/i.test(a.name));
-      if (macAsset && macAsset.browser_download_url) downloadUrl = macAsset.browser_download_url;
+      if (macAsset && macAsset.browser_download_url) {
+        downloadUrl = macAsset.browser_download_url;
+        assetName = macAsset.name || '';
+      }
     }
 
-    const result = { hasUpdate, currentVersion, latestVersion, downloadUrl, releaseUrl: release.html_url };
+    const result = {
+      hasUpdate,
+      currentVersion,
+      latestVersion,
+      downloadUrl,
+      assetName,
+      isPortable,
+      canAutoInstall: process.platform === 'win32' && /\.exe$/i.test(downloadUrl),
+      releaseUrl: release.html_url
+    };
     if (hasUpdate && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('warpdrop:update-available', result);
     }
@@ -435,6 +456,80 @@ async function checkForUpdates() {
     return { hasUpdate: false, currentVersion: app.getVersion() };
   }
 }
+
+function downloadWithProgress(url, destPath, onProgress, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 6) return reject(new Error('Too many redirects'));
+    const req = https.get(url, { headers: { 'User-Agent': 'WarpDrop-Updater' } }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, url).toString();
+        downloadWithProgress(nextUrl, destPath, onProgress, redirects + 1).then(resolve, reject);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const total = parseInt(res.headers['content-length'] || '0', 10) || 0;
+      let received = 0;
+      const out = fs.createWriteStream(destPath);
+      res.on('data', (chunk) => {
+        received += chunk.length;
+        if (onProgress && total > 0) {
+          onProgress(Math.min(100, Math.round((received / total) * 100)));
+        }
+      });
+      res.pipe(out);
+      out.on('finish', () => out.close(() => resolve(destPath)));
+      out.on('error', (err) => {
+        try { fs.unlinkSync(destPath); } catch {}
+        reject(err);
+      });
+    });
+    req.setTimeout(120000, () => req.destroy(new Error('Download timed out')));
+    req.on('error', reject);
+  });
+}
+
+ipcMain.handle('warpdrop:download-install-update', async (_event, targetUrl) => {
+  if (typeof targetUrl !== 'string' || !/^https:\/\//i.test(targetUrl)) {
+    return { ok: false, error: 'Invalid URL' };
+  }
+  if (process.platform !== 'win32' || !/\.exe(\?|$)/i.test(targetUrl)) {
+    shell.openExternal(targetUrl);
+    return { ok: true, external: true };
+  }
+  try {
+    const fileName = decodeURIComponent(path.basename(new URL(targetUrl).pathname)) || 'WarpDrop-update.exe';
+    const destPath = path.join(app.getPath('downloads'), fileName);
+    let lastPct = -1;
+    await downloadWithProgress(targetUrl, destPath, (pct) => {
+      if (pct !== lastPct) {
+        lastPct = pct;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('warpdrop:update-progress', { percent: pct, state: 'downloading' });
+        }
+      }
+    });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('warpdrop:update-progress', { percent: 100, state: 'installing', path: destPath });
+    }
+    // Launch the downloaded installer or portable executable and exit this copy cleanly
+    const child = spawn(destPath, [], { detached: true, stdio: 'ignore' });
+    child.unref();
+    setTimeout(async () => {
+      await shutdownAll();
+      app.exit(0);
+    }, 600);
+    return { ok: true, path: destPath };
+  } catch (err) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('warpdrop:update-progress', { state: 'error', message: err.message || String(err) });
+    }
+    return { ok: false, error: err.message || String(err) };
+  }
+});
 
 ipcMain.handle('warpdrop:check-updates', checkForUpdates);
 
