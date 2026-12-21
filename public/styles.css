@@ -893,6 +893,24 @@ textarea:focus {
   display: none !important;
 }
 
+.phone-only {
+  display: none;
+}
+
+/* On phone / mobile app: focus on connecting, scanning, and sending/receiving files */
+.is-phone .phone-only {
+  display: inline-flex;
+}
+
+.is-phone:not(.show-host-code) .host-code-only {
+  display: none !important;
+}
+
+.is-phone .file-trigger.btn-block {
+  display: flex;
+  width: 100%;
+}
+
 /* Responsive — Tablet & Phone */
 @media (max-width: 820px) {
   .layout {

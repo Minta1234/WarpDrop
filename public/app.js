@@ -62,6 +62,8 @@ const el = {
   connText: document.getElementById('connText'),
   tabQr: document.getElementById('tabQr'),
   tabCircle: document.getElementById('tabCircle'),
+  toggleShowCodeBtn: document.getElementById('toggleShowCodeBtn'),
+  quickScanPhotoInput: document.getElementById('quickScanPhotoInput'),
   circleSubRow: document.getElementById('circleSubRow'),
   styleLoncle: document.getElementById('styleLoncle'),
   styleCircle: document.getElementById('styleCircle'),
@@ -1373,13 +1375,15 @@ function applyPlatformClass() {
   const isNative = !!(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
   const platform = cap && typeof cap.getPlatform === 'function' ? cap.getPlatform() : '';
   if (isNative && platform === 'android') {
-    document.documentElement.classList.add('native-android');
+    document.documentElement.classList.add('native-android', 'is-phone');
   } else if (isNative && platform === 'ios') {
-    document.documentElement.classList.add('native-ios');
-  } else if (/Android/i.test(navigator.userAgent)) {
-    // Also protect standalone Android WebView/PWA if env(safe-area-inset-top) reports 0
+    document.documentElement.classList.add('native-ios', 'is-phone');
+  } else if (isMobileDevice()) {
+    document.documentElement.classList.add('is-phone');
     const isStandalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
-    if (isStandalone) document.documentElement.classList.add('native-android');
+    if (/Android/i.test(navigator.userAgent) && isStandalone) {
+      document.documentElement.classList.add('native-android');
+    }
   }
 }
 
@@ -1486,6 +1490,23 @@ function initEvents() {
     if (f) scanUploadedImage(f);
     e.target.value = '';
   });
+  if (el.quickScanPhotoInput) {
+    el.quickScanPhotoInput.addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (f) {
+        el.scannerModal.classList.remove('hidden');
+        scanUploadedImage(f);
+      }
+      e.target.value = '';
+    });
+  }
+  if (el.toggleShowCodeBtn) {
+    el.toggleShowCodeBtn.addEventListener('click', () => {
+      const showing = document.documentElement.classList.toggle('show-host-code');
+      el.toggleShowCodeBtn.textContent = showing ? 'Hide Code' : 'Show Code';
+      if (showing) renderCodeDisplay();
+    });
+  }
 
   // Lightbox
   el.closeLightboxBtn.addEventListener('click', closeLightbox);

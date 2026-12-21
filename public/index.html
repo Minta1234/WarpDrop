@@ -61,13 +61,14 @@
       <section class="panel connect-panel">
         <div class="panel-head">
           <h2>Connect Device</h2>
-          <div class="tabs" role="tablist" aria-label="Code format">
+          <div class="tabs host-code-only" role="tablist" aria-label="Code format">
             <button id="tabQr" class="tab active" type="button" role="tab" aria-selected="true">QR Code</button>
             <button id="tabCircle" class="tab" type="button" role="tab" aria-selected="false">CircleCode</button>
           </div>
+          <button id="toggleShowCodeBtn" class="link-btn phone-only" type="button">Show Code</button>
         </div>
 
-        <div id="circleSubRow" class="sub-row hidden">
+        <div id="circleSubRow" class="sub-row host-code-only hidden">
           <span class="label-sm">Style</span>
           <div class="mini-tabs">
             <button id="styleLoncle" class="mini-tab active" type="button">LonCle</button>
@@ -76,7 +77,7 @@
           <button id="togglePayloadBtn" class="link-btn" type="button">Short ID</button>
         </div>
 
-        <div class="code-stage">
+        <div class="code-stage host-code-only">
           <div id="qrWrap" class="code-box">
             <canvas id="qrCanvas" width="440" height="440" aria-label="QR Code to connect"></canvas>
           </div>
@@ -106,7 +107,12 @@
             <span>Scan QR / CircleCode</span>
           </button>
 
-          <button id="copyLinkBtn" class="btn btn-outline btn-block" type="button">Copy Room Link</button>
+          <label class="btn btn-outline btn-block phone-only file-trigger">
+            <span>Scan from Photo (Camera)</span>
+            <input id="quickScanPhotoInput" type="file" accept="image/*" capture="environment" hidden>
+          </label>
+
+          <button id="copyLinkBtn" class="btn btn-outline btn-block host-code-only" type="button">Copy Room Link</button>
         </div>
 
         <form id="joinForm" class="join-row" autocomplete="off">

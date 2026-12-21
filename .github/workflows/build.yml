@@ -132,24 +132,40 @@ jobs:
         run: |
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android || true
-          # Replace default Android launcher icons with build/icon.png
+          # Install Pillow explicitly so Android launcher icons are always updated
+          python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
           python3 -c "
-          import os
+          import os, glob
           from PIL import Image
           src = Image.open('build/icon.png').convert('RGBA')
+          bg = (20, 20, 19, 255)
           sizes = {'mipmap-mdpi': 48, 'mipmap-hdpi': 72, 'mipmap-xhdpi': 96, 'mipmap-xxhdpi': 144, 'mipmap-xxxhdpi': 192}
+          fg_sizes = {'mipmap-mdpi': 108, 'mipmap-hdpi': 162, 'mipmap-xhdpi': 216, 'mipmap-xxhdpi': 324, 'mipmap-xxxhdpi': 432}
           for folder, sz in sizes.items():
               d = os.path.join('android/app/src/main/res', folder)
-              if os.path.isdir(d):
-                  resized = src.resize((sz, sz), Image.LANCZOS)
-                  resized.save(os.path.join(d, 'ic_launcher.png'))
-                  resized.save(os.path.join(d, 'ic_launcher_round.png'))
-                  resized.save(os.path.join(d, 'ic_launcher_foreground.png'))
-          " || true
+              os.makedirs(d, exist_ok=True)
+              icon = src.resize((sz, sz), Image.LANCZOS)
+              icon.save(os.path.join(d, 'ic_launcher.png'))
+              icon.save(os.path.join(d, 'ic_launcher_round.png'))
+              # Adaptive foreground with safe margin so Android never clips the arcs
+              fsz = fg_sizes[folder]
+              canvas = Image.new('RGBA', (fsz, fsz), bg)
+              inner = int(fsz * 0.72)
+              fg = src.resize((inner, inner), Image.LANCZOS)
+              off = (fsz - inner) // 2
+              canvas.paste(fg, (off, off), fg)
+              canvas.save(os.path.join(d, 'ic_launcher_foreground.png'))
+          # Set adaptive icon background to match #141413
+          bg_xml = 'android/app/src/main/res/values/ic_launcher_background.xml'
+          if os.path.isfile(bg_xml):
+              with open(bg_xml, 'w') as f:
+                  f.write('<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">#141413</color>\n</resources>\n')
+          print('Updated Android icons successfully!')
+          "
           # Ensure Android manifest includes Camera permission for live QR/CircleCode scanning
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA" />\n    <application|' "$MANIFEST"
+            sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application|' "$MANIFEST"
           fi
           npx cap sync android
 
