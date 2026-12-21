@@ -5,7 +5,8 @@
 ส่งรูปภาพ ไฟล์ทุกประเภท และข้อความระหว่างมือถือกับคอมพิวเตอร์แบบเร็วที่สุด  
 ขับเคลื่อนด้วย **WebRTC P2P** พร้อม **WebSocket Binary Relay**, **QR Code** และ **CircleCode**
 
-**[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**
+**[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
+**[ใช้งานผ่านเว็บได้ทันที: warpdrop.minta1234.com](https://warpdrop.minta1234.com)**
 
 </div>
 

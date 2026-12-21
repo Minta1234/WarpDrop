@@ -5,7 +5,8 @@
 スマホと PC の間で写真・ファイル・テキストを高速かつ簡単に送受信。  
 **WebRTC P2P**（自動 **WebSocket バイナリリレー** フォールバック）、**QR Code**、**CircleCode** に対応。
 
-**[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**
+**[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
+**[Web 版をすぐ使う: warpdrop.minta1234.com](https://warpdrop.minta1234.com)**
 
 </div>
 

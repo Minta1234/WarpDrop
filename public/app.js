@@ -7,6 +7,7 @@ import {
 // ---------------------------------------------------------------------------
 // Constants & State
 // ---------------------------------------------------------------------------
+const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -182,7 +183,7 @@ function getInitialRoom() {
 }
 
 function getRoomUrl(room = state.room) {
-  const base = state.apiBaseUrl || location.origin;
+  const base = state.apiBaseUrl || state.serverOrigin || (isNativeApp() ? PRODUCTION_ORIGIN : location.origin);
   return `${base}/join/${room}`;
 }
 
@@ -355,10 +356,11 @@ function isNativeApp() {
 function loadSavedServerOrigin() {
   try {
     const saved = localStorage.getItem('wd_server_origin') || '';
-    return /^https?:\/\//i.test(saved) ? saved.replace(/\/+$/, '') : '';
+    if (/^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
   } catch {
-    return '';
+    // ignore
   }
+  return isNativeApp() ? PRODUCTION_ORIGIN : '';
 }
 
 function parseTargetFromInput(raw) {
