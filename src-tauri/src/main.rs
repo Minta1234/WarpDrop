@@ -16,41 +16,50 @@ const PRODUCTION_URL: &str = "https://warpdrop.minta1234.com";
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-// Injected before page scripts so even remote warpdrop.minta1234.com sees window.warpdropDesktop
+// Injected synchronously before page scripts so loadServerInfo() never sees undefined warpdropDesktop
 const PRELOAD_SHIM: &str = r#"
 (() => {
   if (window.warpdropDesktop) return;
-  const setup = () => {
-    const tauri = window.__TAURI__;
-    if (!tauri || !tauri.core || typeof tauri.core.invoke !== 'function') return false;
-    const invoke = tauri.core.invoke;
-    const listen = tauri.event && typeof tauri.event.listen === 'function' ? tauri.event.listen : null;
-    window.warpdropDesktop = {
-      isDesktop: true,
-      engine: 'tauri',
-      getAppVersion: () => invoke('get_version'),
-      getMode: () => invoke('get_mode'),
-      switchMode: (mode) => invoke('switch_mode', { mode }),
-      getPublicStatus: () => invoke('get_public_status'),
-      retryTunnel: () => invoke('retry_tunnel'),
-      openExternal: (url) => invoke('open_external', { url }),
-      onPublicStatus: (callback) => {
-        if (!listen) return () => {};
-        let unlisten = null;
-        listen('warpdrop:public-status', (ev) => callback(ev.payload))
-          .then((fn) => { unlisten = fn; })
-          .catch(() => {});
-        return () => { if (unlisten) unlisten(); };
-      },
-      onUpdateAvailable: () => () => {},
-      onUpdateProgress: () => () => {}
+  const waitForTauri = (timeoutMs = 5000) => new Promise((resolve, reject) => {
+    const t0 = Date.now();
+    const check = () => {
+      const t = window.__TAURI__;
+      if (t && t.core && typeof t.core.invoke === 'function') return resolve(t);
+      if (Date.now() - t0 > timeoutMs) return reject(new Error('Tauri bridge unavailable'));
+      setTimeout(check, 10);
     };
-    return true;
+    check();
+  });
+  const invoke = (cmd, args) => waitForTauri().then((t) => t.core.invoke(cmd, args));
+  window.warpdropDesktop = {
+    isDesktop: true,
+    engine: 'tauri',
+    getAppVersion: () => invoke('get_version'),
+    getMode: () => invoke('get_mode'),
+    switchMode: (mode) => invoke('switch_mode', { mode }),
+    getPublicStatus: () => invoke('get_public_status'),
+    retryTunnel: () => invoke('retry_tunnel'),
+    openExternal: (url) => invoke('open_external', { url }),
+    onPublicStatus: (callback) => {
+      let unlisten = null;
+      let cancelled = false;
+      waitForTauri().then((t) => {
+        if (cancelled || !t.event || typeof t.event.listen !== 'function') return;
+        t.event.listen('warpdrop:public-status', (ev) => callback(ev.payload))
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlisten = fn;
+          })
+          .catch(() => {});
+      }).catch(() => {});
+      return () => {
+        cancelled = true;
+        if (unlisten) unlisten();
+      };
+    },
+    onUpdateAvailable: () => () => {},
+    onUpdateProgress: () => () => {}
   };
-  if (!setup()) {
-    const t = setInterval(() => { if (setup()) clearInterval(t); }, 10);
-    setTimeout(() => clearInterval(t), 5000);
-  }
 })();
 "#;
 
@@ -139,6 +148,17 @@ fn splash_html(text: &str) -> String {
         })
         .collect();
     format!("data:text/html;charset=utf-8,{encoded}")
+}
+
+fn reemit_status_soon(app: AppHandle, state: AppState) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(450));
+        if let Ok(guard) = state.lock() {
+            let status = guard.public_status.clone();
+            drop(guard);
+            let _ = app.emit("warpdrop:public-status", status);
+        }
+    });
 }
 
 fn emit_status(app: &AppHandle, state: &AppState, next: PublicStatus) {
@@ -293,6 +313,7 @@ fn spawn_cloudflared_tunnel(app: AppHandle, state: AppState, port: u16, navigate
                             (app.get_webview_window("main"), local_url.parse())
                         {
                             let _ = win.navigate(parsed);
+                            reemit_status_soon(app.clone(), state.clone());
                         }
                     }
                     break;
@@ -410,6 +431,7 @@ fn switch_mode(app: AppHandle, state: State<'_, AppState>, mode: String) -> Resu
         );
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.navigate(PRODUCTION_URL.parse().map_err(|e| format!("{e}"))?);
+            reemit_status_soon(app.clone(), state.inner().clone());
         }
         return Ok(PRODUCTION_URL.to_string());
     }
