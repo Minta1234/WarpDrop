@@ -5,6 +5,8 @@ const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const https = require('https');
+const http = require('http');
+const { WebSocket } = require('ws');
 const { startServer, stopServer } = require(path.join(__dirname, '..', 'server.js'));
 
 const PRODUCTION_URL = 'https://warpdrop.minta1234.com';
@@ -164,88 +166,118 @@ function killTunnelProcess() {
   }
 }
 
-function waitForTunnelReady(baseUrl, maxWaitMs = 60000) {
+function probeHttpHealth(baseUrl, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const client = /^https:/i.test(baseUrl) ? https : http;
+    const req = client.get(`${baseUrl}/api/health`, { timeout: timeoutMs }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          resolve(false);
+          return;
+        }
+        try {
+          const data = JSON.parse(body);
+          resolve(Boolean(data && data.ok === true));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function probeWebSocketPing(baseUrl, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    let done = false;
+    let ws;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (ws) {
+        try { ws.terminate(); } catch {}
+      }
+      resolve(ok);
+    };
+
+    const timer = setTimeout(() => finish(false), timeoutMs);
+
+    try {
+      const u = new URL(baseUrl);
+      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${wsProto}//${u.host}/ws?room=PROBE1`;
+      ws = new WebSocket(wsUrl, { handshakeTimeout: timeoutMs });
+    } catch {
+      finish(false);
+      return;
+    }
+
+    ws.on('open', () => {
+      try {
+        ws.send(JSON.stringify({ type: 'ping' }));
+      } catch {
+        finish(false);
+      }
+    });
+
+    ws.on('message', (data) => {
+      try {
+        const msg = JSON.parse(data.toString('utf8'));
+        if (msg && msg.type === 'pong') {
+          try { ws.close(); } catch {}
+          finish(true);
+        }
+      } catch {
+        // ignore non-JSON
+      }
+    });
+
+    ws.on('error', () => finish(false));
+    ws.on('close', () => finish(false));
+  });
+}
+
+async function waitForTunnelReady(baseUrl, maxWaitMs = 60000) {
   const deadline = Date.now() + maxWaitMs;
-  let streak = 0;
   let attempt = 0;
 
-  return new Promise((resolve) => {
-    const retry = () => {
-      streak = 0;
-      if (Date.now() < deadline && !isShuttingDown && currentMode === 'personal') {
-        setTimeout(probe, 800);
-      } else {
-        resolve(false);
-      }
-    };
+  while (Date.now() < deadline && !isShuttingDown && currentMode === 'personal') {
+    attempt++;
+    setPublicStatus({
+      state: 'connecting',
+      url: '',
+      message: `Verifying HTTPS health (attempt ${attempt})...`
+    });
 
-    const runSettleCountdown = (secondsLeft) => {
-      if (isShuttingDown || currentMode !== 'personal') {
-        resolve(false);
-        return;
-      }
-      if (secondsLeft <= 0) {
-        resolve(true);
-        return;
-      }
+    const healthOk = await probeHttpHealth(baseUrl, 4000);
+    if (isShuttingDown || currentMode !== 'personal') return false;
+
+    if (healthOk) {
       setPublicStatus({
         state: 'connecting',
         url: '',
-        message: `Server ready — finalizing DNS (${secondsLeft}s)...`
+        message: 'Testing live WebSocket through tunnel...'
       });
-      setTimeout(() => runSettleCountdown(secondsLeft - 1), 1000);
-    };
-
-    const probe = () => {
-      if (isShuttingDown || currentMode !== 'personal') {
-        resolve(false);
-        return;
+      const wsOk = await probeWebSocketPing(baseUrl, 5000);
+      if (isShuttingDown || currentMode !== 'personal') return false;
+      if (wsOk) {
+        return true;
       }
-      attempt++;
-      setPublicStatus({
-        state: 'connecting',
-        url: '',
-        message: `Verifying public HTTPS tunnel (check ${attempt}, ${streak}/3)...`
-      });
+    }
 
-      const req = https.get(`${baseUrl}/api/health`, { timeout: 4000 }, (res) => {
-        let body = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => { body += chunk; });
-        res.on('end', () => {
-          if (res.statusCode !== 200) {
-            retry();
-            return;
-          }
-          try {
-            const data = JSON.parse(body);
-            if (!data || data.ok !== true) {
-              retry();
-              return;
-            }
-          } catch {
-            retry();
-            return;
-          }
-
-          streak++;
-          if (streak >= 3) {
-            runSettleCountdown(3);
-          } else {
-            setTimeout(probe, 800);
-          }
-        });
-      });
-
-      req.on('error', retry);
-      req.on('timeout', () => {
-        req.destroy();
-        retry();
-      });
-    };
-
-    probe();
-  });
+    if (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  }
+  return false;
 }
 
 function startSshFallback(port) {
@@ -366,16 +398,45 @@ async function startPublicTunnel(port) {
 
   const result = await new Promise((resolve) => {
     let settled = false;
-    let announced = false;
+    let tunnelUrl = '';
+    let edgeRegistered = false;
+    let verifying = false;
+    let edgeFallbackTimer = null;
+
     const finish = (res) => {
       if (settled) return;
       settled = true;
       clearTimeout(urlTimer);
+      clearTimeout(edgeFallbackTimer);
       resolve(res);
     };
 
+    const beginVerification = () => {
+      if (verifying || settled || !tunnelUrl) return;
+      verifying = true;
+      clearTimeout(edgeFallbackTimer);
+      setPublicStatus({
+        state: 'connecting',
+        url: '',
+        message: 'Edge connected — testing HTTPS & WebSocket...'
+      });
+      waitForTunnelReady(tunnelUrl).then((ok) => {
+        if (isShuttingDown || currentMode !== 'personal') {
+          finish({ ok: false, url: '' });
+          return;
+        }
+        if (ok) {
+          setPublicStatus({ state: 'ready', url: tunnelUrl, message: 'Public HTTPS link ready' });
+          finish({ ok: true, url: tunnelUrl });
+        } else {
+          killTunnelProcess();
+          finish({ ok: false, url: '' });
+        }
+      });
+    };
+
     const urlTimer = setTimeout(() => {
-      if (!announced) {
+      if (!tunnelUrl) {
         killTunnelProcess();
         finish({ ok: false, url: '' });
       }
@@ -393,27 +454,34 @@ async function startPublicTunnel(port) {
     }
 
     const onOutput = (chunk) => {
-      if (announced || settled) return;
+      if (settled) return;
       const text = chunk.toString('utf8');
-      const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
-      if (match) {
-        announced = true;
-        clearTimeout(urlTimer);
-        const url = match[0];
-        setPublicStatus({ state: 'connecting', url: '', message: 'Verifying public HTTPS tunnel...' });
-        waitForTunnelReady(url).then((ok) => {
-          if (isShuttingDown || currentMode !== 'personal') {
-            finish({ ok: false, url: '' });
-            return;
-          }
-          if (ok) {
-            setPublicStatus({ state: 'ready', url, message: 'Public HTTPS link ready' });
-            finish({ ok: true, url });
+
+      if (!tunnelUrl) {
+        const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
+        if (match) {
+          tunnelUrl = match[0];
+          clearTimeout(urlTimer);
+          setPublicStatus({
+            state: 'connecting',
+            url: '',
+            message: 'Tunnel URL allocated — waiting for Cloudflare edge registration...'
+          });
+          if (edgeRegistered) {
+            beginVerification();
           } else {
-            killTunnelProcess();
-            finish({ ok: false, url: '' });
+            // Safety fallback if cloudflared log wording changes in future versions
+            edgeFallbackTimer = setTimeout(beginVerification, 8000);
           }
-        });
+        }
+      }
+
+      if (!edgeRegistered && /Registered tunnel connection/i.test(text)) {
+        edgeRegistered = true;
+        clearTimeout(edgeFallbackTimer);
+        if (tunnelUrl) {
+          beginVerification();
+        }
       }
     };
 
@@ -421,7 +489,7 @@ async function startPublicTunnel(port) {
     tunnelProc.stderr.on('data', onOutput);
     tunnelProc.on('exit', () => {
       tunnelProc = null;
-      if (!announced && !settled) {
+      if (!verifying && !settled) {
         finish({ ok: false, url: '' });
       } else if (!isShuttingDown && currentMode === 'personal' && publicStatus.state === 'ready') {
         setPublicStatus({
