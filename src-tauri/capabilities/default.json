@@ -5,12 +5,22 @@
   "windows": ["main"],
   "remote": {
     "urls": [
+      "https://warpdrop.minta1234.com",
       "https://warpdrop.minta1234.com/*",
+      "http://127.0.0.1:*",
       "http://127.0.0.1:*/*",
+      "http://localhost:*",
       "http://localhost:*/*"
     ]
   },
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:event:default",
+    "allow-get-version",
+    "allow-get-mode",
+    "allow-get-public-status",
+    "allow-switch-mode",
+    "allow-retry-tunnel",
+    "allow-open-external"
   ]
 }

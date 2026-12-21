@@ -7,12 +7,15 @@ dist-mobile/
 dist-go/
 dist/
 src-tauri/target/
+src-tauri/gen/
+src-tauri/permissions/
+server-go/*.syso
 build/*
 !build/icon.png
 
 # Capacitor generated native projects (generated automatically in CI)
-android/
-ios/
+/android/
+/ios/
 
 # Cloudflare Wrangler
 .wrangler/

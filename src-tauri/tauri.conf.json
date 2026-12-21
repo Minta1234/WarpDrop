@@ -16,6 +16,8 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "WarpDrop Corporate",
+    "copyright": "Copyright (C) 2026 WarpDrop Corporate",
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"

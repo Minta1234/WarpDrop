@@ -110,6 +110,34 @@ function serializePeer(peer) {
 
 function createServerBundle() {
   const rooms = new Map();
+  const roomHosts = new Map();
+  const roomBans = new Map();
+
+  function closeKickedWsLater(ws) {
+    setTimeout(() => {
+      try {
+        ws.close(4001, 'Kicked');
+      } catch {}
+    }, 80);
+  }
+
+  function extractClientIp(req) {
+    const cf = req && req.headers && req.headers['cf-connecting-ip'];
+    if (cf) return String(cf).trim();
+    const xff = req && req.headers && req.headers['x-forwarded-for'];
+    if (xff) return String(xff).split(',')[0].trim();
+    return (req && req.socket && req.socket.remoteAddress) || '';
+  }
+
+  function pickNextHost(room) {
+    let best = null;
+    for (const candidate of room.values()) {
+      if (!best || candidate.joinedAt < best.joinedAt) {
+        best = candidate;
+      }
+    }
+    return best ? best.id : null;
+  }
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -179,21 +207,36 @@ function createServerBundle() {
   // Prevent unhandled 'error' events when underlying HTTP server hits EADDRINUSE
   wss.on('error', () => {});
 
-  function removePeer(peer) {
+  function removePeer(peer, kicked = false) {
     if (!peer.roomId) return;
-    const room = rooms.get(peer.roomId);
-    if (!room) return;
-    room.delete(peer.id);
-    for (const other of room.values()) {
-      sendJson(other.ws, { type: 'peer-left', peerId: peer.id });
+    const roomId = peer.roomId;
+    const room = rooms.get(roomId);
+    if (!room) {
+      peer.roomId = null;
+      return;
     }
+    room.delete(peer.id);
+    let hostId = null;
     if (room.size === 0) {
-      rooms.delete(peer.roomId);
+      rooms.delete(roomId);
+      roomHosts.delete(roomId);
+      roomBans.delete(roomId);
+    } else {
+      hostId = roomHosts.get(roomId) || null;
+      if (!hostId || hostId === peer.id || !room.has(hostId)) {
+        hostId = pickNextHost(room);
+        roomHosts.set(roomId, hostId);
+      }
+    }
+    const payload = { type: 'peer-left', peerId: peer.id, hostId };
+    if (kicked) payload.kicked = true;
+    for (const other of room.values()) {
+      sendJson(other.ws, payload);
     }
     peer.roomId = null;
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req) => {
     ws._warpAlive = true;
     ws.on('pong', () => {
       ws._warpAlive = true;
@@ -204,6 +247,10 @@ function createServerBundle() {
       roomId: null,
       name: 'Device',
       deviceType: 'desktop',
+      clientId: '',
+      clientIp: extractClientIp(req),
+      userAgent: (req && req.headers && String(req.headers['user-agent'] || '')) || '',
+      fingerprint: '',
       joinedAt: Date.now(),
       ws
     };
@@ -262,6 +309,18 @@ function createServerBundle() {
             removePeer(peer);
           }
 
+          const cleanName = String(msg.deviceName || 'Device').trim().slice(0, 40) || 'Device';
+          const cleanType = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+          const cleanClientId = String(msg.clientId || '').trim().slice(0, 64);
+          const fingerprint = `${peer.clientIp}|${peer.userAgent}|${cleanName}|${cleanType}`;
+          const bans = roomBans.get(rawRoom);
+          if (bans && (bans.has(fingerprint) || (cleanClientId && bans.has(`cid:${cleanClientId}`)))) {
+            sendJson(ws, { type: 'kicked', room: rawRoom, message: 'You were removed from this room' });
+            sendJson(ws, { type: 'error', message: 'You were removed from this room' });
+            closeKickedWsLater(ws);
+            return;
+          }
+
           let room = rooms.get(rawRoom);
           if (!room) {
             room = new Map();
@@ -275,8 +334,10 @@ function createServerBundle() {
 
           const wasInRoom = room.has(peer.id);
           peer.roomId = rawRoom;
-          peer.name = String(msg.deviceName || 'Device').slice(0, 40);
-          peer.deviceType = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+          peer.name = cleanName;
+          peer.deviceType = cleanType;
+          peer.clientId = cleanClientId;
+          peer.fingerprint = fingerprint;
           peer.joinedAt = Date.now();
 
           const existingPeers = Array.from(room.values())
@@ -284,11 +345,17 @@ function createServerBundle() {
             .map(serializePeer);
 
           room.set(peer.id, peer);
+          let hostId = roomHosts.get(rawRoom);
+          if (!hostId || !room.has(hostId)) {
+            hostId = peer.id;
+            roomHosts.set(rawRoom, hostId);
+          }
 
           sendJson(ws, {
             type: 'joined',
             room: rawRoom,
             peerId: peer.id,
+            hostId,
             peers: existingPeers
           });
 
@@ -328,6 +395,33 @@ function createServerBundle() {
             from: peer.id,
             data: msg.data
           });
+          break;
+        }
+
+        case 'kick': {
+          if (!peer.roomId || !msg.target) return;
+          const room = rooms.get(peer.roomId);
+          const hostId = roomHosts.get(peer.roomId);
+          if (!room || hostId !== peer.id) {
+            sendJson(ws, { type: 'error', message: 'Only the room host can kick devices' });
+            return;
+          }
+          const target = room.get(msg.target);
+          if (!target || target.id === peer.id) return;
+          let bans = roomBans.get(peer.roomId);
+          if (!bans) {
+            bans = new Set();
+            roomBans.set(peer.roomId, bans);
+          }
+          if (target.fingerprint) bans.add(target.fingerprint);
+          if (target.clientId) bans.add(`cid:${target.clientId}`);
+          sendJson(target.ws, {
+            type: 'kicked',
+            room: peer.roomId,
+            by: peer.name
+          });
+          removePeer(target, true);
+          closeKickedWsLater(target.ws);
           break;
         }
 

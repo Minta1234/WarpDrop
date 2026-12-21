@@ -72,13 +72,17 @@ type peerInfo struct {
 }
 
 type peer struct {
-	id         string
-	roomID     string
-	name       string
-	deviceType string
-	joinedAt   int64
-	conn       *websocket.Conn
-	writeMu    sync.Mutex
+	id          string
+	roomID      string
+	name        string
+	deviceType  string
+	clientID    string
+	clientIP    string
+	userAgent   string
+	fingerprint string
+	joinedAt    int64
+	conn        *websocket.Conn
+	writeMu     sync.Mutex
 }
 
 func (p *peer) info() peerInfo {
@@ -111,12 +115,59 @@ func (p *peer) sendPing() error {
 }
 
 type hub struct {
-	mu    sync.RWMutex
-	rooms map[string]map[string]*peer
+	mu        sync.RWMutex
+	rooms     map[string]map[string]*peer
+	roomHosts map[string]string
+	roomBans  map[string]map[string]struct{}
 }
 
 func newHub() *hub {
-	return &hub{rooms: make(map[string]map[string]*peer)}
+	return &hub{
+		rooms:     make(map[string]map[string]*peer),
+		roomHosts: make(map[string]string),
+		roomBans:  make(map[string]map[string]struct{}),
+	}
+}
+
+func closeKickedConnLater(conn *websocket.Conn) {
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(4001, "Kicked"),
+			time.Now().Add(2*time.Second),
+		)
+		_ = conn.Close()
+	}()
+}
+
+func extractClientIP(r *http.Request) string {
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		return cf
+	}
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if first := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0]); first != "" {
+			return first
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && host != "" {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func pickNextHost(room map[string]*peer) string {
+	var best *peer
+	for _, candidate := range room {
+		if best == nil || candidate.joinedAt < best.joinedAt {
+			best = candidate
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.id
 }
 
 func (h *hub) roomCount() int {
@@ -126,6 +177,10 @@ func (h *hub) roomCount() int {
 }
 
 func (h *hub) removePeer(p *peer) {
+	h.removePeerWithReason(p, false)
+}
+
+func (h *hub) removePeerWithReason(p *peer, kicked bool) {
 	h.mu.Lock()
 	if p.roomID == "" {
 		h.mu.Unlock()
@@ -143,19 +198,74 @@ func (h *hub) removePeer(p *peer) {
 	for _, other := range room {
 		others = append(others, other)
 	}
+	var hostID string
 	if len(room) == 0 {
 		delete(h.rooms, roomID)
+		delete(h.roomHosts, roomID)
+		delete(h.roomBans, roomID)
+	} else {
+		hostID = h.roomHosts[roomID]
+		if hostID == "" || hostID == p.id || room[hostID] == nil {
+			hostID = pickNextHost(room)
+			h.roomHosts[roomID] = hostID
+		}
 	}
 	p.roomID = ""
 	h.mu.Unlock()
 
-	msg := map[string]any{"type": "peer-left", "peerId": p.id}
+	msg := map[string]any{"type": "peer-left", "peerId": p.id, "hostId": hostID}
+	if kicked {
+		msg["kicked"] = true
+	}
 	for _, other := range others {
 		_ = other.sendJSON(msg)
 	}
 }
 
-func (h *hub) joinRoom(p *peer, rawRoom, deviceName, deviceType string) {
+func (h *hub) kickPeer(p *peer, targetID string) {
+	if p.roomID == "" || targetID == "" {
+		return
+	}
+	h.mu.Lock()
+	roomID := p.roomID
+	room := h.rooms[roomID]
+	hostID := h.roomHosts[roomID]
+	var target *peer
+	if room != nil {
+		target = room[targetID]
+	}
+	if room == nil || hostID != p.id {
+		h.mu.Unlock()
+		_ = p.sendJSON(map[string]any{"type": "error", "message": "Only the room host can kick devices"})
+		return
+	}
+	if target == nil || target.id == p.id {
+		h.mu.Unlock()
+		return
+	}
+	bans := h.roomBans[roomID]
+	if bans == nil {
+		bans = make(map[string]struct{})
+		h.roomBans[roomID] = bans
+	}
+	if target.fingerprint != "" {
+		bans[target.fingerprint] = struct{}{}
+	}
+	if target.clientID != "" {
+		bans["cid:"+target.clientID] = struct{}{}
+	}
+	h.mu.Unlock()
+
+	_ = target.sendJSON(map[string]any{
+		"type": "kicked",
+		"room": roomID,
+		"by":   p.name,
+	})
+	h.removePeerWithReason(target, true)
+	closeKickedConnLater(target.conn)
+}
+
+func (h *hub) joinRoom(p *peer, rawRoom, deviceName, deviceType, clientID string) {
 	roomID := nonRoomRe.ReplaceAllString(strings.ToUpper(rawRoom), "")
 	if !roomIDRe.MatchString(roomID) {
 		_ = p.sendJSON(map[string]any{"type": "error", "message": "Invalid room code"})
@@ -177,8 +287,35 @@ func (h *hub) joinRoom(p *peer, rawRoom, deviceName, deviceType string) {
 	if deviceType == "mobile" {
 		dType = "mobile"
 	}
+	cid := strings.TrimSpace(clientID)
+	if len(cid) > 64 {
+		cid = cid[:64]
+	}
+	fp := fmt.Sprintf("%s|%s|%s|%s", p.clientIP, p.userAgent, name, dType)
 
 	h.mu.Lock()
+	if bans := h.roomBans[roomID]; bans != nil {
+		_, fpBanned := bans[fp]
+		cidBanned := false
+		if cid != "" {
+			_, cidBanned = bans["cid:"+cid]
+		}
+		if fpBanned || cidBanned {
+			h.mu.Unlock()
+			_ = p.sendJSON(map[string]any{
+				"type":    "kicked",
+				"room":    roomID,
+				"message": "You were removed from this room",
+			})
+			_ = p.sendJSON(map[string]any{
+				"type":    "error",
+				"message": "You were removed from this room",
+			})
+			closeKickedConnLater(p.conn)
+			return
+		}
+	}
+
 	room := h.rooms[roomID]
 	if room == nil {
 		room = make(map[string]*peer)
@@ -194,6 +331,8 @@ func (h *hub) joinRoom(p *peer, rawRoom, deviceName, deviceType string) {
 	p.roomID = roomID
 	p.name = name
 	p.deviceType = dType
+	p.clientID = cid
+	p.fingerprint = fp
 	p.joinedAt = time.Now().UnixMilli()
 
 	existing := make([]peerInfo, 0, len(room))
@@ -205,6 +344,11 @@ func (h *hub) joinRoom(p *peer, rawRoom, deviceName, deviceType string) {
 		}
 	}
 	room[p.id] = p
+	hostID := h.roomHosts[roomID]
+	if hostID == "" || room[hostID] == nil {
+		hostID = p.id
+		h.roomHosts[roomID] = hostID
+	}
 	joinedInfo := p.info()
 	h.mu.Unlock()
 
@@ -212,6 +356,7 @@ func (h *hub) joinRoom(p *peer, rawRoom, deviceName, deviceType string) {
 		"type":   "joined",
 		"room":   roomID,
 		"peerId": p.id,
+		"hostId": hostID,
 		"peers":  existing,
 	})
 
@@ -343,6 +488,7 @@ type wsEnvelope struct {
 	Room       string          `json:"room"`
 	DeviceName string          `json:"deviceName"`
 	DeviceType string          `json:"deviceType"`
+	ClientID   string          `json:"clientId"`
 	Target     string          `json:"target"`
 	Data       json.RawMessage `json:"data"`
 }
@@ -406,6 +552,8 @@ func main() {
 			id:         randomPeerID(),
 			name:       "Device",
 			deviceType: "desktop",
+			clientIP:   extractClientIP(r),
+			userAgent:  r.Header.Get("User-Agent"),
 			joinedAt:   time.Now().UnixMilli(),
 			conn:       conn,
 		}
@@ -484,7 +632,7 @@ func main() {
 			case "ping":
 				_ = p.sendJSON(map[string]any{"type": "pong", "ts": time.Now().UnixMilli()})
 			case "join":
-				h.joinRoom(p, env.Room, env.DeviceName, env.DeviceType)
+				h.joinRoom(p, env.Room, env.DeviceName, env.DeviceType, env.ClientID)
 			case "signal":
 				if target := h.getTarget(p, env.Target); target != nil {
 					_ = target.sendJSON(map[string]any{
@@ -501,6 +649,8 @@ func main() {
 						"data": env.Data,
 					})
 				}
+			case "kick":
+				h.kickPeer(p, env.Target)
 			case "leave":
 				h.removePeer(p)
 			}
