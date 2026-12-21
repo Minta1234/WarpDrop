@@ -581,8 +581,8 @@ async function openScanner() {
           }
         }
 
-        // 2) Non-blocking CircleCode scan in Web Worker every ~240ms
-        if (state.scanWorker && !state.scanWorkerBusy && now - lastCcAt >= 240) {
+        // 2) Fast non-blocking CircleCode scan (Rust WASM in Web Worker) every ~100ms
+        if (state.scanWorker && !state.scanWorkerBusy && now - lastCcAt >= 100) {
           lastCcAt = now;
           try {
             ccCtx.drawImage(el.scannerVideo, sx, sy, side, side, 0, 0, 420, 420);
