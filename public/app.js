@@ -53,6 +53,7 @@ const state = {
 // DOM Refs
 // ---------------------------------------------------------------------------
 const el = {
+  updateBtn: document.getElementById('updateBtn'),
   themeBtn: document.getElementById('themeBtn'),
   deviceNameBtn: document.getElementById('deviceNameBtn'),
   deviceIconSlot: document.getElementById('deviceIconSlot'),
@@ -1560,6 +1561,16 @@ function initEvents() {
 
   if (window.warpdropDesktop && window.warpdropDesktop.onPublicStatus) {
     window.warpdropDesktop.onPublicStatus(handleDesktopPublicStatus);
+  }
+
+  if (window.warpdropDesktop && window.warpdropDesktop.onUpdateAvailable) {
+    window.warpdropDesktop.onUpdateAvailable((info) => {
+      if (!info || !info.hasUpdate || !el.updateBtn) return;
+      el.updateBtn.textContent = `Update v${info.latestVersion}`;
+      el.updateBtn.classList.remove('hidden');
+      el.updateBtn.onclick = () => window.warpdropDesktop.openExternal(info.downloadUrl || info.releaseUrl);
+      showToast(`New version available: v${info.latestVersion}`, 4000);
+    });
   }
 }
 

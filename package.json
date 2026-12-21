@@ -1,6 +1,6 @@
 {
   "name": "warpdrop",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Fast P2P file, photo, and text transfer between phone and computer via WebRTC, QR Code, and CircleCode.",
   "author": "WarpDrop Contributors",
   "main": "desktop/main.js",
@@ -16,8 +16,15 @@
     "cap:sync": "npx cap sync"
   },
   "build": {
-    "appId": "app.warpdrop.desktop",
+    "appId": "com.minta1234.WarpDrop",
     "productName": "WarpDrop",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "Minta1234",
+        "repo": "WarpDrop"
+      }
+    ],
     "directories": {
       "output": "dist-desktop"
     },

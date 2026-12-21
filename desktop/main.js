@@ -271,6 +271,80 @@ function createWindow(url) {
 }
 
 ipcMain.handle('warpdrop:get-public-status', () => publicStatus);
+ipcMain.handle('warpdrop:get-version', () => app.getVersion());
+ipcMain.handle('warpdrop:open-external', (_event, targetUrl) => {
+  if (typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)) {
+    shell.openExternal(targetUrl);
+  }
+});
+
+function compareVersions(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function fetchLatestRelease() {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      'https://api.github.com/repos/Minta1234/WarpDrop/releases/latest',
+      { headers: { 'User-Agent': 'WarpDrop-Updater', Accept: 'application/vnd.github+json' } },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`HTTP ${res.statusCode}`));
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.setTimeout(10000, () => req.destroy(new Error('Update check timeout')));
+    req.on('error', reject);
+  });
+}
+
+async function checkForUpdates() {
+  try {
+    const release = await fetchLatestRelease();
+    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
+    const currentVersion = app.getVersion();
+    const hasUpdate = latestVersion && compareVersions(latestVersion, currentVersion) > 0;
+
+    let downloadUrl = release.html_url || 'https://github.com/Minta1234/WarpDrop/releases/latest';
+    const assets = Array.isArray(release.assets) ? release.assets : [];
+    if (process.platform === 'win32') {
+      const winAsset = assets.find((a) => /\.exe$/i.test(a.name));
+      if (winAsset && winAsset.browser_download_url) downloadUrl = winAsset.browser_download_url;
+    } else if (process.platform === 'darwin') {
+      const archKey = process.arch === 'arm64' ? 'arm64' : 'x64';
+      const macAsset = assets.find((a) => new RegExp(`${archKey}.*\\.dmg$`, 'i').test(a.name))
+        || assets.find((a) => /\.dmg$/i.test(a.name));
+      if (macAsset && macAsset.browser_download_url) downloadUrl = macAsset.browser_download_url;
+    }
+
+    const result = { hasUpdate, currentVersion, latestVersion, downloadUrl, releaseUrl: release.html_url };
+    if (hasUpdate && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('warpdrop:update-available', result);
+    }
+    return result;
+  } catch {
+    return { hasUpdate: false, currentVersion: app.getVersion() };
+  }
+}
+
+ipcMain.handle('warpdrop:check-updates', checkForUpdates);
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -304,6 +378,8 @@ app.whenReady().then(async () => {
   createWindow(`http://127.0.0.1:${localPort}`);
   // Auto-open no-login public HTTPS tunnel in background
   startPublicTunnel(localPort);
+  // Check GitHub Releases for newer app versions
+  setTimeout(() => { checkForUpdates(); }, 3000);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
