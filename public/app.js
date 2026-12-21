@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.1.9';
+const APP_VERSION = '1.1.10';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -288,17 +288,63 @@ function renderQRCode() {
   }
 }
 
+function encodeCirclePayload(room, baseUrl) {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!cleanBase || cleanBase === PRODUCTION_ORIGIN) {
+    return `WD:${room}`;
+  }
+  try {
+    const u = new URL(cleanBase);
+    if (u.hostname.endsWith('.trycloudflare.com')) {
+      return `CF:${u.hostname.slice(0, -'.trycloudflare.com'.length)}/${room}`;
+    }
+    if (u.hostname.endsWith('.lhr.life')) {
+      return `LH:${u.hostname.slice(0, -'.lhr.life'.length)}/${room}`;
+    }
+    if (u.protocol === 'http:') {
+      return `LN:${u.host}/${room}`;
+    }
+  } catch {
+    // fall through
+  }
+  return `${cleanBase}/join/${room}`;
+}
+
+function buildFittingCircleModel(payload) {
+  // Try default scanner density first (fastest live scan pass), then higher densities if needed
+  const attempts = [
+    { density: 0.35, rings: [6, 7, 8, 9, 10, 11, 12] },
+    { density: 0.40, rings: [7, 8, 9, 10, 11, 12] },
+    { density: 0.45, rings: [7, 8, 9, 10, 11, 12] },
+    { density: 0.49, rings: [7, 8, 9, 10, 11, 12] }
+  ];
+  let lastErr;
+  for (const group of attempts) {
+    for (const rings of group.rings) {
+      try {
+        return buildModel(payload, { rings, density: group.density });
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+  throw lastErr || new Error('Payload too long for CircleCode');
+}
+
 function renderCircleCode() {
   if (!state.room) return;
   try {
-    // Always include full URL when hosting on a custom/Personal tunnel so phones know which server to join
-    const mustUseFullUrl = Boolean(state.apiBaseUrl && state.apiBaseUrl !== PRODUCTION_ORIGIN);
-    const useFullUrl = mustUseFullUrl || state.payloadMode === 'url';
-    const payload = useFullUrl
-      ? getRoomUrl(state.room)
-      : `WD:${state.room}`;
-    const rings = useFullUrl ? 8 : 6;
-    const model = buildModel(payload, { rings, density: 0.35 });
+    const activeBase = state.apiBaseUrl || state.serverOrigin || (isNativeApp() ? PRODUCTION_ORIGIN : location.origin);
+    let payload;
+    if (activeBase && activeBase !== PRODUCTION_ORIGIN) {
+      // Always encode compact origin + room for Personal/LAN/custom servers so phones join the right host
+      payload = encodeCirclePayload(state.room, activeBase);
+    } else if (state.payloadMode === 'url') {
+      payload = getRoomUrl(state.room);
+    } else {
+      payload = `WD:${state.room}`;
+    }
+    const model = buildFittingCircleModel(payload);
     const svg = renderToSVG(model, {
       style: state.circleStyle,
       dark: '#141413',
@@ -391,10 +437,57 @@ function parseTargetFromInput(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
 
-  // Try parsing as a full URL first so we preserve the server origin
-  if (/^https?:\/\//i.test(s)) {
+  const upper = s.toUpperCase();
+
+  // Compact CircleCode payloads
+  if (upper.startsWith('CF:')) {
+    const rest = s.slice(3);
+    const slash = rest.lastIndexOf('/');
+    if (slash > 0) {
+      const sub = rest.slice(0, slash).trim();
+      const code = rest.slice(slash + 1).toUpperCase().replace(/[^A-Z2-9]/g, '');
+      if (sub && code.length >= 4 && code.length <= 12) {
+        return { room: code, origin: `https://${sub}.trycloudflare.com` };
+      }
+    }
+  }
+  if (upper.startsWith('LH:')) {
+    const rest = s.slice(3);
+    const slash = rest.lastIndexOf('/');
+    if (slash > 0) {
+      const sub = rest.slice(0, slash).trim();
+      const code = rest.slice(slash + 1).toUpperCase().replace(/[^A-Z2-9]/g, '');
+      if (sub && code.length >= 4 && code.length <= 12) {
+        return { room: code, origin: `https://${sub}.lhr.life` };
+      }
+    }
+  }
+  if (upper.startsWith('LN:')) {
+    const rest = s.slice(3);
+    const slash = rest.lastIndexOf('/');
+    if (slash > 0) {
+      const host = rest.slice(0, slash).trim();
+      const code = rest.slice(slash + 1).toUpperCase().replace(/[^A-Z2-9]/g, '');
+      if (host && code.length >= 4 && code.length <= 12) {
+        return { room: code, origin: `http://${host}` };
+      }
+    }
+  }
+  if (upper.startsWith('WD:')) {
+    const code = s.slice(3).toUpperCase().replace(/[^A-Z2-9]/g, '');
+    if (code.length >= 4 && code.length <= 12) {
+      return { room: code, origin: PRODUCTION_ORIGIN };
+    }
+  }
+
+  // Try parsing as a full URL (or bare host/path without protocol) to preserve the server origin
+  const urlCandidate = /^https?:\/\//i.test(s)
+    ? s
+    : (/^[a-z0-9.-]+(\.[a-z]{2,}|:\d+)\/(join\/)?[a-z0-9]+/i.test(s) ? `https://${s}` : '');
+
+  if (urlCandidate) {
     try {
-      const u = new URL(s);
+      const u = new URL(urlCandidate);
       const joinMatch = u.pathname.match(/\/join\/([A-Za-z0-9]+)/i);
       const rawCode = joinMatch ? joinMatch[1] : u.searchParams.get('room');
       const code = rawCode ? rawCode.toUpperCase().replace(/[^A-Z2-9]/g, '') : '';
@@ -426,7 +519,13 @@ function handleDecodedText(text, sourceLabel) {
   if (navigator.vibrate) navigator.vibrate([50, 30, 50]);
   closeScanner();
   switchRoom(parsed.room, true, parsed.origin);
-  showToast(`Joined room ${parsed.room} (${sourceLabel})`);
+  if (parsed.origin && parsed.origin !== PRODUCTION_ORIGIN) {
+    let host = parsed.origin;
+    try { host = new URL(parsed.origin).host; } catch {}
+    showToast(`Joined ${parsed.room} on ${host}`);
+  } else {
+    showToast(`Joined room ${parsed.room} (${sourceLabel})`);
+  }
   return true;
 }
 
@@ -1460,13 +1559,15 @@ function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
     } catch {}
   }
 
-  if (state.serverOrigin) {
-    const isCustom = state.serverOrigin !== PRODUCTION_ORIGIN;
+  const displayOrigin = state.serverOrigin || location.origin;
+  if (displayOrigin && !String(displayOrigin).startsWith('file:')) {
+    const isCustom = Boolean(state.serverOrigin && state.serverOrigin !== PRODUCTION_ORIGIN);
+    const fullLink = `${displayOrigin.replace(/\/+$/, '')}/join/${clean}`;
     el.networkLabel.innerHTML = isCustom
       ? `Connected Server • <button type="button" id="resetPublicBtn" class="link-btn">Use Public</button>`
       : `Connected Server`;
-    el.lanLink.href = `${state.serverOrigin}/join/${clean}`;
-    el.lanLink.textContent = `${state.serverOrigin} (${clean})`;
+    el.lanLink.href = fullLink;
+    el.lanLink.textContent = fullLink;
     el.networkNote.classList.remove('hidden');
     const resetBtn = document.getElementById('resetPublicBtn');
     if (resetBtn) {
@@ -1575,7 +1676,10 @@ async function loadServerInfo() {
     if (data.mode === 'cloudflare') {
       el.routeModeLabel.textContent = 'Cloudflare / WebRTC';
       state.apiBaseUrl = '';
-      el.networkNote.classList.add('hidden');
+      // Preserve Connected Server link if phone scanned a Personal/custom QR or CircleCode
+      if (!state.serverOrigin) {
+        el.networkNote.classList.add('hidden');
+      }
       return;
     }
 
