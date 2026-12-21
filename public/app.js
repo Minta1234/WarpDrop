@@ -42,6 +42,9 @@ const state = {
   sending: false,
   scanStream: null,
   scanTimer: null,
+  scanWorker: null,
+  scanWorkerBusy: false,
+  scanSessionId: 0,
   scanBusy: false,
   facingMode: 'environment',
   torchOn: false,
@@ -448,12 +451,13 @@ async function decodeCanvasBoth(canvas, ctx) {
 }
 
 async function openScanner() {
+  const sessionId = ++state.scanSessionId;
+  stopScanner(false);
+
   el.scannerModal.classList.remove('hidden');
   el.scannerStatus.textContent = 'Opening camera...';
   el.scannerHint.classList.add('hidden');
   el.torchBtn.classList.add('hidden');
-
-  stopScanner();
 
   if (window.isSecureContext === false) {
     el.scannerStatus.textContent = 'Live camera is blocked on HTTP';
@@ -473,99 +477,170 @@ async function openScanner() {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: state.facingMode },
-        width: { ideal: 1280 },
+        width: { ideal: 960 },
         height: { ideal: 720 }
       },
       audio: false
     });
+
+    // If user tapped Close while camera was opening, release immediately
+    if (sessionId !== state.scanSessionId) {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+      return;
+    }
+
     state.scanStream = stream;
     el.scannerVideo.srcObject = stream;
     await el.scannerVideo.play();
+    if (sessionId !== state.scanSessionId) {
+      stopScanner(false);
+      return;
+    }
+
     el.scannerStatus.textContent = 'Point camera at a QR Code or CircleCode';
 
     const track = stream.getVideoTracks()[0];
     const caps = track && typeof track.getCapabilities === 'function' ? track.getCapabilities() : {};
     if (caps.torch) el.torchBtn.classList.remove('hidden');
 
-    const work = document.createElement('canvas');
-    const workCtx = work.getContext('2d', { willReadFrequently: true });
-    let tickCount = 0;
-
-    state.scanTimer = setInterval(async () => {
-      if (state.scanBusy || !el.scannerVideo.videoWidth) return;
-      state.scanBusy = true;
+    // Offload CircleCode decoding to background Web Worker so UI & Close button never freeze
+    if (typeof Worker !== 'undefined') {
       try {
-        const vw = el.scannerVideo.videoWidth;
-        const vh = el.scannerVideo.videoHeight;
-        const maxSide = 640;
-        const scale = Math.min(1, maxSide / Math.max(vw, vh));
-        work.width = Math.round(vw * scale);
-        work.height = Math.round(vh * scale);
-        workCtx.drawImage(el.scannerVideo, 0, 0, work.width, work.height);
-
-        // Run QR every tick; CircleCode every 2nd tick to keep mobile smooth
-        const imgData = workCtx.getImageData(0, 0, work.width, work.height);
-        const detector = initBarcodeDetector();
-        if (detector) {
-          try {
-            const codes = await detector.detect(work);
-            if (codes && codes.length > 0 && codes[0].rawValue) {
-              if (handleDecodedText(codes[0].rawValue, 'QR')) return;
-            }
-          } catch {
-            // fallback
+        const worker = new Worker('/vendor/circlecode/scanner-worker.js', { type: 'module' });
+        worker.onmessage = (e) => {
+          if (sessionId !== state.scanSessionId) return;
+          state.scanWorkerBusy = false;
+          const { ok, result } = e.data || {};
+          if (ok && result && result.ok && result.text) {
+            handleDecodedText(result.text, 'CircleCode');
           }
-        }
-        if (typeof window.jsQR === 'function') {
-          const qr = window.jsQR(imgData.data, work.width, work.height, { inversionAttempts: 'attemptBoth' });
-          if (qr && qr.data) {
-            if (handleDecodedText(qr.data, 'QR')) return;
-          }
-        }
-        if (tickCount % 2 === 0) {
-          const side = Math.min(vw, vh);
-          const sq = document.createElement('canvas');
-          sq.width = 480;
-          sq.height = 480;
-          const sqCtx = sq.getContext('2d', { willReadFrequently: true });
-          sqCtx.drawImage(el.scannerVideo, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, 480, 480);
-          const sqData = sqCtx.getImageData(0, 0, 480, 480);
-          const cc = scanImageData(sqData, { aggressive: true, perspective: true });
-          if (cc && cc.ok && cc.text) {
-            if (handleDecodedText(cc.text, 'CircleCode')) return;
-          }
-        }
-        tickCount++;
+        };
+        worker.onerror = () => {
+          state.scanWorkerBusy = false;
+        };
+        state.scanWorker = worker;
+        state.scanWorkerBusy = false;
       } catch {
-        // continue scanning
-      } finally {
-        state.scanBusy = false;
+        state.scanWorker = null;
       }
-    }, 140);
+    }
+
+    const qrWork = document.createElement('canvas');
+    qrWork.width = 360;
+    qrWork.height = 360;
+    const qrCtx = qrWork.getContext('2d', { willReadFrequently: true });
+
+    const ccWork = document.createElement('canvas');
+    ccWork.width = 420;
+    ccWork.height = 420;
+    const ccCtx = ccWork.getContext('2d', { willReadFrequently: true });
+
+    const detector = initBarcodeDetector();
+    let lastQrAt = 0;
+    let lastCcAt = 0;
+
+    const loop = async (now) => {
+      if (sessionId !== state.scanSessionId || !state.scanStream) return;
+
+      const vw = el.scannerVideo.videoWidth;
+      const vh = el.scannerVideo.videoHeight;
+      if (vw && vh) {
+        const side = Math.min(vw, vh);
+        const sx = (vw - side) / 2;
+        const sy = (vh - side) / 2;
+
+        // 1) Fast QR scan every ~90ms
+        if (!state.scanBusy && now - lastQrAt >= 90) {
+          lastQrAt = now;
+          state.scanBusy = true;
+          try {
+            qrCtx.drawImage(el.scannerVideo, sx, sy, side, side, 0, 0, 360, 360);
+            let found = false;
+            if (detector) {
+              try {
+                const codes = await detector.detect(qrWork);
+                if (sessionId !== state.scanSessionId) return;
+                if (codes && codes.length > 0 && codes[0].rawValue) {
+                  found = handleDecodedText(codes[0].rawValue, 'QR');
+                }
+              } catch {
+                // fall through to jsQR
+              }
+            } else if (typeof window.jsQR === 'function') {
+              const imgData = qrCtx.getImageData(0, 0, 360, 360);
+              const qr = window.jsQR(imgData.data, 360, 360, { inversionAttempts: 'dontInvert' });
+              if (qr && qr.data) {
+                found = handleDecodedText(qr.data, 'QR');
+              }
+            }
+            if (found) return;
+          } catch {
+            // continue
+          } finally {
+            state.scanBusy = false;
+          }
+        }
+
+        // 2) Non-blocking CircleCode scan in Web Worker every ~240ms
+        if (state.scanWorker && !state.scanWorkerBusy && now - lastCcAt >= 240) {
+          lastCcAt = now;
+          try {
+            ccCtx.drawImage(el.scannerVideo, sx, sy, side, side, 0, 0, 420, 420);
+            const ccData = ccCtx.getImageData(0, 0, 420, 420);
+            state.scanWorkerBusy = true;
+            state.scanWorker.postMessage(
+              { type: 'scan', imageData: ccData, options: { aggressive: true, perspective: true } },
+              [ccData.data.buffer]
+            );
+          } catch {
+            state.scanWorkerBusy = false;
+          }
+        }
+      }
+
+      if (sessionId === state.scanSessionId) {
+        state.scanTimer = requestAnimationFrame(loop);
+      }
+    };
+
+    state.scanTimer = requestAnimationFrame(loop);
   } catch (err) {
+    if (sessionId !== state.scanSessionId) return;
     el.scannerStatus.textContent = 'Unable to open camera';
     el.scannerHint.textContent = `${err.message || err} — You can use "Scan from Photo" instead.`;
     el.scannerHint.classList.remove('hidden');
   }
 }
 
-function stopScanner() {
+function stopScanner(bumpSession = true) {
+  if (bumpSession) state.scanSessionId++;
   if (state.scanTimer) {
-    clearInterval(state.scanTimer);
+    cancelAnimationFrame(state.scanTimer);
     state.scanTimer = null;
   }
-  if (state.scanStream) {
-    state.scanStream.getTracks().forEach((t) => t.stop());
-    state.scanStream = null;
+  if (state.scanWorker) {
+    try { state.scanWorker.terminate(); } catch {}
+    state.scanWorker = null;
   }
-  el.scannerVideo.srcObject = null;
+  state.scanWorkerBusy = false;
   state.scanBusy = false;
   state.torchOn = false;
+
+  const stream = state.scanStream;
+  state.scanStream = null;
+  el.scannerVideo.srcObject = null;
+  if (stream) {
+    // Stop camera tracks asynchronously so Close button responds instantaneously
+    setTimeout(() => {
+      stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+    }, 0);
+  }
 }
 
 function closeScanner() {
-  stopScanner();
+  // Hide modal FIRST so tapping Close feels instant on every phone
   el.scannerModal.classList.add('hidden');
+  stopScanner(true);
 }
 
 async function scanUploadedImage(file) {
@@ -1586,6 +1661,12 @@ function initEvents() {
   // Lightbox
   el.closeLightboxBtn.addEventListener('click', closeLightbox);
   el.lightboxBackdrop.addEventListener('click', closeLightbox);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!el.scannerModal.classList.contains('hidden')) closeScanner();
+      if (!el.lightboxModal.classList.contains('hidden')) closeLightbox();
+    }
+  });
 
   // Pickers
   el.pickFilesBtn.addEventListener('click', () => el.fileInput.click());
