@@ -5,7 +5,8 @@ node_modules/
 dist-desktop/
 dist-mobile/
 dist/
-build/
+build/*
+!build/icon.png
 
 # Capacitor generated native projects (generated automatically in CI)
 android/

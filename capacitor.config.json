@@ -6,7 +6,16 @@
     "androidScheme": "https",
     "iosScheme": "https"
   },
+  "android": {
+    "adjustMarginsForEdgeToEdge": "auto",
+    "backgroundColor": "#f6f6f4"
+  },
   "plugins": {
+    "StatusBar": {
+      "overlaysWebView": false,
+      "style": "LIGHT",
+      "backgroundColor": "#f6f6f4"
+    },
     "SplashScreen": {
       "launchShowDuration": 0
     }

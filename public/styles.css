@@ -1075,6 +1075,21 @@ textarea:focus {
   }
 }
 
+.native-android .shell {
+  padding-top: max(40px, env(safe-area-inset-top));
+  padding-bottom: max(52px, env(safe-area-inset-bottom));
+}
+
+.native-android .topbar {
+  top: max(28px, env(safe-area-inset-top));
+}
+
+.native-android .modal-box,
+.native-android .modal-wide {
+  padding-top: max(40px, env(safe-area-inset-top));
+  padding-bottom: max(52px, env(safe-area-inset-bottom));
+}
+
 @media (max-width: 360px) {
   #deviceNameBtn {
     display: none;

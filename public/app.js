@@ -1364,7 +1364,23 @@ async function loadServerInfo() {
 // ---------------------------------------------------------------------------
 // Events
 // ---------------------------------------------------------------------------
+function applyPlatformClass() {
+  const cap = window.Capacitor;
+  const isNative = !!(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
+  const platform = cap && typeof cap.getPlatform === 'function' ? cap.getPlatform() : '';
+  if (isNative && platform === 'android') {
+    document.documentElement.classList.add('native-android');
+  } else if (isNative && platform === 'ios') {
+    document.documentElement.classList.add('native-ios');
+  } else if (/Android/i.test(navigator.userAgent)) {
+    // Also protect standalone Android WebView/PWA if env(safe-area-inset-top) reports 0
+    const isStandalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
+    if (isStandalone) document.documentElement.classList.add('native-android');
+  }
+}
+
 function initEvents() {
+  applyPlatformClass();
   applyTheme(state.theme);
   el.deviceIconSlot.innerHTML = state.deviceType === 'mobile' ? SVG_MOBILE : SVG_DESKTOP;
   el.deviceNameLabel.textContent = state.deviceName;

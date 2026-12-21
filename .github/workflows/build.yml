@@ -132,6 +132,20 @@ jobs:
         run: |
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android || true
+          # Replace default Android launcher icons with build/icon.png
+          python3 -c "
+          import os
+          from PIL import Image
+          src = Image.open('build/icon.png').convert('RGBA')
+          sizes = {'mipmap-mdpi': 48, 'mipmap-hdpi': 72, 'mipmap-xhdpi': 96, 'mipmap-xxhdpi': 144, 'mipmap-xxxhdpi': 192}
+          for folder, sz in sizes.items():
+              d = os.path.join('android/app/src/main/res', folder)
+              if os.path.isdir(d):
+                  resized = src.resize((sz, sz), Image.LANCZOS)
+                  resized.save(os.path.join(d, 'ic_launcher.png'))
+                  resized.save(os.path.join(d, 'ic_launcher_round.png'))
+                  resized.save(os.path.join(d, 'ic_launcher_foreground.png'))
+          " || true
           # Ensure Android manifest includes Camera permission for live QR/CircleCode scanning
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
@@ -183,6 +197,11 @@ jobs:
         run: |
           npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
           npx cap add ios || true
+          # Replace default iOS app icon with build/icon.png
+          ICON_DIR="ios/App/App/Assets.xcassets/AppIcon.appiconset"
+          if [ -d "$ICON_DIR" ]; then
+            cp build/icon.png "$ICON_DIR/AppIcon-512@2x.png"
+          fi
           # Required by iOS for live camera QR/CircleCode scanning and photo picker
           PLIST="ios/App/App/Info.plist"
           if [ -f "$PLIST" ]; then
