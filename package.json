@@ -1,6 +1,6 @@
 {
   "name": "warpdrop",
-  "version": "1.1.15",
+  "version": "1.2.0",
   "description": "Fast P2P file, photo, and text transfer between phone and computer via WebRTC, QR Code, and CircleCode.",
   "author": "WarpDrop Contributors",
   "main": "desktop/main.js",
@@ -15,6 +15,9 @@
     "build:win": "electron-builder --win --x64",
     "build:mac": "electron-builder --mac",
     "build:linux": "electron-builder --linux --x64",
+    "server:go": "go run ./server-go",
+    "build:go": "cd server-go && go build -ldflags=\"-s -w\" -o ../dist-go/warpdrop-server.exe .",
+    "tauri:check": "cargo check --manifest-path src-tauri/Cargo.toml",
     "cap:sync": "npx cap sync"
   },
   "build": {

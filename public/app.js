@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.1.15';
+const APP_VERSION = '1.2.0';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -24,9 +24,76 @@ const ICE_SERVERS = [
 const SVG_DESKTOP = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>';
 const SVG_MOBILE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2"/><line x1="12" x2="12.01" y1="18" y2="18"/></svg>';
 
+function isDesktopApp() {
+  return Boolean(
+    (window.warpdropDesktop && window.warpdropDesktop.isDesktop) ||
+    window.__TAURI__ ||
+    window.__TAURI_INTERNALS__
+  );
+}
+
+// Expose Electron-compatible bridge when running inside Tauri v2 (ultra-low-RAM shell)
+function installTauriDesktopShim() {
+  if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
+    // Ensure both setMode and switchMode aliases are always available
+    if (typeof window.warpdropDesktop.switchMode === 'function' && typeof window.warpdropDesktop.setMode !== 'function') {
+      window.warpdropDesktop.setMode = window.warpdropDesktop.switchMode;
+    } else if (typeof window.warpdropDesktop.setMode === 'function' && typeof window.warpdropDesktop.switchMode !== 'function') {
+      window.warpdropDesktop.switchMode = window.warpdropDesktop.setMode;
+    }
+    return;
+  }
+  const tauri = window.__TAURI__;
+  const internals = window.__TAURI_INTERNALS__;
+  const invoke =
+    (tauri && tauri.core && typeof tauri.core.invoke === 'function' && ((cmd, args) => tauri.core.invoke(cmd, args))) ||
+    (internals && typeof internals.invoke === 'function' && ((cmd, args) => internals.invoke(cmd, args))) ||
+    null;
+  if (!invoke) return;
+
+  const listen = tauri && tauri.event && typeof tauri.event.listen === 'function' ? tauri.event.listen : null;
+  const switchMode = (mode) => invoke('switch_mode', { mode });
+  window.warpdropDesktop = {
+    isDesktop: true,
+    engine: 'tauri',
+    getAppVersion: () => invoke('get_version'),
+    getMode: () => invoke('get_mode'),
+    switchMode,
+    setMode: switchMode,
+    getPublicStatus: () => invoke('get_public_status'),
+    retryTunnel: () => invoke('retry_tunnel'),
+    openExternal: (url) => invoke('open_external', { url }),
+    onPublicStatus: (callback) => {
+      if (!listen) return () => {};
+      let unlisten = null;
+      listen('warpdrop:public-status', (ev) => callback(ev.payload)).then((fn) => { unlisten = fn; }).catch(() => {});
+      return () => { if (unlisten) unlisten(); };
+    },
+    onUpdateAvailable: () => () => {},
+    onUpdateProgress: () => () => {}
+  };
+}
+
+installTauriDesktopShim();
+
+function loadClientId() {
+  try {
+    let cid = localStorage.getItem('wd_client_id');
+    if (!cid) {
+      cid = Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+      localStorage.setItem('wd_client_id', cid);
+    }
+    return cid;
+  } catch {
+    return Math.random().toString(36).slice(2, 10);
+  }
+}
+
 const state = {
   room: '',
   peerId: null,
+  hostId: null,
+  clientId: loadClientId(),
   ws: null,
   wsConnected: false,
   reconnectTimer: null,
@@ -52,7 +119,10 @@ const state = {
   torchOn: false,
   barcodeDetector: null,
   serverOrigin: loadSavedServerOrigin(), // remote server origin for native phone app / cross-host QR join
-  apiBaseUrl: '' // populated for LAN/public URL when on localhost/desktop
+  apiBaseUrl: '', // populated for LAN/public URL when on localhost/desktop
+  desktopStatusTimer: null,
+  desktopStatusRetries: 0,
+  lastReadyPublicUrl: ''
 };
 
 // ---------------------------------------------------------------------------
@@ -412,8 +482,14 @@ function isEphemeralTunnel(origin) {
 }
 
 function loadSavedServerOrigin() {
-  // Desktop App always talks directly to the origin loaded in its window
-  if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
+  // Desktop App always talks directly to the origin loaded in its window — never use stale localStorage LAN IPs
+  if (isDesktopApp()) {
+    try {
+      localStorage.removeItem('wd_server_origin');
+      localStorage.removeItem('warpdrop_custom_server');
+    } catch {
+      // ignore
+    }
     return '';
   }
   try {
@@ -839,14 +915,19 @@ function connectWS() {
       type: 'join',
       room: state.room,
       deviceName: state.deviceName,
-      deviceType: state.deviceType
+      deviceType: state.deviceType,
+      clientId: state.clientId
     });
   });
 
-  ws.addEventListener('close', () => {
+  ws.addEventListener('close', (ev) => {
     if (ws._wdClosing || ws !== state.ws) return;
     state.wsConnected = false;
     updateConnectionBadge();
+    if (ev && ev.code === 4001) {
+      handleKickedFromRoom(state.room, '');
+      return;
+    }
     state.reconnectTimer = setTimeout(connectWS, 1800);
   });
 
@@ -872,10 +953,27 @@ function sendWs(payload) {
   }
 }
 
+function handleKickedFromRoom(oldRoom, byName) {
+  if (state.ws && state.ws._wdKicked) return;
+  if (state.ws) {
+    state.ws._wdKicked = true;
+    state.ws._wdClosing = true;
+  }
+  clearTimeout(state.reconnectTimer);
+  for (const p of state.peers.values()) cleanupPeer(p);
+  state.peers.clear();
+  state.hostId = null;
+  renderPeers();
+  updateConnectionBadge();
+  switchRoom(generateRoomCode(), false);
+  showToast(`You were removed from room ${oldRoom || ''}${byName ? ` by ${byName}` : ''}`);
+}
+
 function handleWsMessage(msg) {
   switch (msg.type) {
     case 'joined': {
       state.peerId = msg.peerId;
+      state.hostId = msg.hostId || null;
       for (const p of state.peers.values()) cleanupPeer(p);
       state.peers.clear();
       for (const peerInfo of msg.peers || []) {
@@ -893,14 +991,21 @@ function handleWsMessage(msg) {
       break;
     }
     case 'peer-left': {
+      if (msg.hostId !== undefined) {
+        state.hostId = msg.hostId;
+      }
       const p = state.peers.get(msg.peerId);
       if (p) {
-        showToast(`${p.name} left the room`);
+        showToast(msg.kicked ? `${p.name} was removed from the room` : `${p.name} left the room`);
         cleanupPeer(p);
         state.peers.delete(msg.peerId);
-        renderPeers();
-        updateConnectionBadge();
       }
+      renderPeers();
+      updateConnectionBadge();
+      break;
+    }
+    case 'kicked': {
+      handleKickedFromRoom(msg.room || state.room, msg.by || '');
       break;
     }
     case 'signal':
@@ -1245,6 +1350,59 @@ function sendText(text) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Low-RAM OPFS Disk-Streaming Receiver (avoids holding large files in RAM)
+// ---------------------------------------------------------------------------
+const OPFS_THRESHOLD_BYTES = 16 * 1024 * 1024; // stream files >= 16 MB directly to disk
+
+async function getOpfsTempDir() {
+  if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+    return null;
+  }
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle('warpdrop-tmp', { create: true });
+}
+
+async function initOpfsWriter(transferId) {
+  try {
+    const dir = await getOpfsTempDir();
+    if (!dir) return null;
+    const safeName = String(transferId || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const handle = await dir.getFileHandle(safeName, { create: true });
+    if (typeof handle.createWritable !== 'function') return null;
+    const writable = await handle.createWritable();
+    return { dir, name: safeName, handle, writable };
+  } catch {
+    return null;
+  }
+}
+
+async function removeOpfsEntry(name) {
+  if (!name) return;
+  try {
+    const dir = await getOpfsTempDir();
+    if (dir) await dir.removeEntry(name);
+  } catch {
+    // already removed or unavailable
+  }
+}
+
+async function cleanupOpfsTemp() {
+  try {
+    const dir = await getOpfsTempDir();
+    if (!dir || typeof dir.entries !== 'function') return;
+    const names = [];
+    for await (const [name] of dir.entries()) {
+      names.push(name);
+    }
+    for (const name of names) {
+      await dir.removeEntry(name).catch(() => {});
+    }
+  } catch {
+    // OPFS unavailable
+  }
+}
+
 function handleControlMessage(fromId, msg) {
   const peer = state.peers.get(fromId);
   if (!msg || !msg.type) return;
@@ -1264,13 +1422,32 @@ function handleControlMessage(fromId, msg) {
   }
 
   if (msg.type === 'file-start' && peer) {
-    peer.incomingChunks.set(msg.id, {
+    const useOpfs = (msg.size || 0) >= OPFS_THRESHOLD_BYTES &&
+      Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function');
+    const incoming = {
       meta: msg,
       parts: [],
       received: 0,
       startTime: performance.now(),
-      lastUiUpdate: 0
-    });
+      lastUiUpdate: 0,
+      useOpfs,
+      opfs: null,
+      opfsReady: null,
+      writeChain: Promise.resolve(),
+      opfsFailed: false
+    };
+    if (useOpfs) {
+      incoming.opfsReady = initOpfsWriter(msg.id).then((writer) => {
+        if (!writer) {
+          incoming.useOpfs = false;
+          incoming.opfsFailed = true;
+          return null;
+        }
+        incoming.opfs = writer;
+        return writer;
+      });
+    }
+    peer.incomingChunks.set(msg.id, incoming);
     addFeedItem({
       id: msg.id,
       direction: 'received',
@@ -1282,6 +1459,7 @@ function handleControlMessage(fromId, msg) {
       speedBps: 0,
       status: 'receiving',
       url: null,
+      opfsName: null,
       peerName: peer.name,
       transport: isP2POpen(peer) ? 'P2P' : 'Relay'
     });
@@ -1299,8 +1477,28 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
   const incoming = peer.incomingChunks.get(transferId);
   if (!incoming) return;
 
-  incoming.parts.push(new Uint8Array(chunkUint8));
-  incoming.received += chunkUint8.byteLength;
+  const chunkCopy = new Uint8Array(chunkUint8);
+  if (incoming.useOpfs && !incoming.opfsFailed) {
+    incoming.writeChain = incoming.writeChain.then(async () => {
+      const writer = incoming.opfs || (incoming.opfsReady ? await incoming.opfsReady : null);
+      if (!writer || !writer.writable) {
+        incoming.useOpfs = false;
+        incoming.opfsFailed = true;
+        incoming.parts.push(chunkCopy);
+        return;
+      }
+      try {
+        await writer.writable.write(chunkCopy);
+      } catch {
+        incoming.useOpfs = false;
+        incoming.opfsFailed = true;
+        incoming.parts.push(chunkCopy);
+      }
+    });
+  } else {
+    incoming.parts.push(chunkCopy);
+  }
+  incoming.received += chunkCopy.byteLength;
 
   const item = state.transfers.get(transferId);
   const now = performance.now();
@@ -1315,18 +1513,45 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
   }
 }
 
-function finalizeIncomingFile(peer, transferId) {
+async function finalizeIncomingFile(peer, transferId) {
   const incoming = peer.incomingChunks.get(transferId);
   if (!incoming) return;
   peer.incomingChunks.delete(transferId);
 
-  const blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+  let blob;
+  let opfsName = null;
+  if (incoming.opfsReady) {
+    await incoming.opfsReady;
+  }
+  await incoming.writeChain;
+
+  if (incoming.opfs && incoming.useOpfs && !incoming.opfsFailed) {
+    try {
+      await incoming.opfs.writable.close();
+      blob = await incoming.opfs.handle.getFile();
+      opfsName = incoming.opfs.name;
+      incoming.parts = [];
+    } catch {
+      blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+      incoming.parts = [];
+      removeOpfsEntry(incoming.opfs.name);
+    }
+  } else {
+    blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+    incoming.parts = [];
+  }
+
   const url = URL.createObjectURL(blob);
   const item = state.transfers.get(transferId);
-  if (!item) return;
+  if (!item) {
+    URL.revokeObjectURL(url);
+    if (opfsName) removeOpfsEntry(opfsName);
+    return;
+  }
 
   const elapsedSec = Math.max(0.001, (performance.now() - incoming.startTime) / 1000);
   item.url = url;
+  item.opfsName = opfsName;
   item.progress = 100;
   item.speedBps = incoming.received / elapsedSec;
   item.status = 'done';
@@ -1350,6 +1575,11 @@ function triggerDownload(url, filename) {
 // ---------------------------------------------------------------------------
 // UI Rendering
 // ---------------------------------------------------------------------------
+function kickPeer(peerId) {
+  if (!peerId) return;
+  sendWs({ type: 'kick', target: peerId });
+}
+
 function renderPeers() {
   const peers = Array.from(state.peers.values());
   el.peerCount.textContent = peers.length;
@@ -1358,6 +1588,7 @@ function renderPeers() {
     return;
   }
 
+  const isHost = Boolean(state.hostId && state.peerId === state.hostId);
   el.peersList.innerHTML = '';
   for (const p of peers) {
     const row = document.createElement('div');
@@ -1368,11 +1599,25 @@ function renderPeers() {
     left.innerHTML = `${p.deviceType === 'mobile' ? SVG_MOBILE : SVG_DESKTOP}<span class="peer-name"></span>`;
     left.querySelector('.peer-name').textContent = p.name;
 
+    const actions = document.createElement('div');
+    actions.className = 'peer-actions';
+
     const badge = document.createElement('span');
     badge.className = `badge badge-${p.transport}`;
     badge.textContent = p.transport === 'p2p' ? 'P2P' : p.transport === 'relay' ? 'Relay' : '...';
+    actions.appendChild(badge);
 
-    row.append(left, badge);
+    if (isHost) {
+      const kickBtn = document.createElement('button');
+      kickBtn.type = 'button';
+      kickBtn.className = 'peer-kick-btn';
+      kickBtn.title = 'Remove from room';
+      kickBtn.textContent = 'Kick';
+      kickBtn.addEventListener('click', () => kickPeer(p.id));
+      actions.appendChild(kickBtn);
+    }
+
+    row.append(left, actions);
     el.peersList.appendChild(row);
   }
 }
@@ -1390,6 +1635,29 @@ function updateFeedItem(item) {
   const existing = document.getElementById(`feed-${item.id}`);
   if (!existing) return;
   existing.replaceWith(buildFeedNode(item));
+  updateFeedControls();
+}
+
+function removeFeedItem(itemId) {
+  const item = state.transfers.get(itemId);
+  if (item) {
+    if (item.url) {
+      if (el.lightboxImg && el.lightboxImg.src === item.url) {
+        closeLightbox();
+      }
+      URL.revokeObjectURL(item.url);
+    }
+    if (item.opfsName) {
+      removeOpfsEntry(item.opfsName);
+    }
+  }
+  state.transfers.delete(itemId);
+  state.feedOrder = state.feedOrder.filter((id) => id !== itemId);
+  const node = document.getElementById(`feed-${itemId}`);
+  if (node) node.remove();
+  if (state.feedOrder.length === 0) {
+    el.feedList.innerHTML = '<div class="empty-inline empty-tall">No transfers yet</div>';
+  }
   updateFeedControls();
 }
 
@@ -1424,6 +1692,14 @@ function buildFeedNode(item) {
     copyBtn.textContent = 'Copy';
     copyBtn.onclick = () => copyText(item.text, 'Copied to clipboard');
     btns.appendChild(copyBtn);
+    const delTextBtn = document.createElement('button');
+    delTextBtn.type = 'button';
+    delTextBtn.className = 'btn btn-outline btn-sm feed-del-btn';
+    delTextBtn.textContent = '×';
+    delTextBtn.title = 'Delete';
+    delTextBtn.setAttribute('aria-label', 'Delete');
+    delTextBtn.onclick = () => removeFeedItem(item.id);
+    btns.appendChild(delTextBtn);
     top.append(info, btns);
 
     const body = document.createElement('div');
@@ -1494,6 +1770,14 @@ function buildFeedNode(item) {
     dl.textContent = 'Save';
     btns.appendChild(dl);
   }
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.className = 'btn btn-outline btn-sm feed-del-btn';
+  delBtn.textContent = '×';
+  delBtn.title = 'Delete';
+  delBtn.setAttribute('aria-label', 'Delete');
+  delBtn.onclick = () => removeFeedItem(item.id);
+  btns.appendChild(delBtn);
 
   top.append(info, btns);
   card.appendChild(top);
@@ -1544,7 +1828,8 @@ function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
     showToast('Room code must be 4–12 characters');
     return;
   }
-  const cleanOrigin = newOrigin && /^https?:\/\//i.test(newOrigin)
+  const desktop = isDesktopApp();
+  const cleanOrigin = !desktop && newOrigin && /^https?:\/\//i.test(newOrigin)
     ? newOrigin.replace(/\/+$/, '')
     : '';
   const originChanged = Boolean(cleanOrigin && cleanOrigin !== state.serverOrigin);
@@ -1559,23 +1844,33 @@ function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
     } catch {}
   }
 
-  const displayOrigin = state.serverOrigin || location.origin;
-  if (displayOrigin && !String(displayOrigin).startsWith('file:')) {
-    const isCustom = Boolean(state.serverOrigin && state.serverOrigin !== PRODUCTION_ORIGIN);
-    const fullLink = `${displayOrigin.replace(/\/+$/, '')}/join/${clean}`;
-    el.networkLabel.innerHTML = isCustom
-      ? `Connected Server • <button type="button" id="resetPublicBtn" class="link-btn">Use Public</button>`
-      : `Connected Server`;
-    el.lanLink.href = fullLink;
-    el.lanLink.textContent = fullLink;
-    el.networkNote.classList.remove('hidden');
-    const resetBtn = document.getElementById('resetPublicBtn');
-    if (resetBtn) {
-      resetBtn.onclick = () => {
-        try { localStorage.removeItem('wd_server_origin'); } catch {}
-        switchRoom(state.room, false, PRODUCTION_ORIGIN);
-        showToast('Switched to Public server');
-      };
+  if (desktop) {
+    // In Desktop mode, never overwrite the Public HTTPS link with 127.0.0.1
+    if (state.apiBaseUrl) {
+      const fullLink = `${state.apiBaseUrl.replace(/\/+$/, '')}/join/${clean}`;
+      el.lanLink.href = fullLink;
+      el.lanLink.textContent = fullLink;
+      el.networkNote.classList.remove('hidden');
+    }
+  } else {
+    const displayOrigin = state.serverOrigin || location.origin;
+    if (displayOrigin && !String(displayOrigin).startsWith('file:')) {
+      const isCustom = Boolean(state.serverOrigin && state.serverOrigin !== PRODUCTION_ORIGIN);
+      const fullLink = `${displayOrigin.replace(/\/+$/, '')}/join/${clean}`;
+      el.networkLabel.innerHTML = isCustom
+        ? `Connected Server • <button type="button" id="resetPublicBtn" class="link-btn">Use Public</button>`
+        : `Connected Server`;
+      el.lanLink.href = fullLink;
+      el.lanLink.textContent = fullLink;
+      el.networkNote.classList.remove('hidden');
+      const resetBtn = document.getElementById('resetPublicBtn');
+      if (resetBtn) {
+        resetBtn.onclick = () => {
+          try { localStorage.removeItem('wd_server_origin'); } catch {}
+          switchRoom(state.room, false, PRODUCTION_ORIGIN);
+          showToast('Switched to Public server');
+        };
+      }
     }
   }
 
@@ -1600,12 +1895,104 @@ function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
   }
 }
 
+function clearDesktopStatusPoll() {
+  if (state.desktopStatusTimer) {
+    clearTimeout(state.desktopStatusTimer);
+    state.desktopStatusTimer = null;
+  }
+}
+
+function scheduleDesktopStatusPoll() {
+  clearDesktopStatusPoll();
+  if (!isDesktopApp()) return;
+  if (state.desktopStatusRetries >= 30) return;
+  state.desktopStatusRetries += 1;
+  state.desktopStatusTimer = setTimeout(async () => {
+    state.desktopStatusTimer = null;
+    installTauriDesktopShim();
+    if (!window.warpdropDesktop || typeof window.warpdropDesktop.getPublicStatus !== 'function') {
+      scheduleDesktopStatusPoll();
+      return;
+    }
+    try {
+      const next = await window.warpdropDesktop.getPublicStatus();
+      if (next) {
+        handleDesktopPublicStatus(next);
+      } else {
+        scheduleDesktopStatusPoll();
+      }
+    } catch {
+      scheduleDesktopStatusPoll();
+    }
+  }, 1000);
+}
+
+async function loadDesktopLanFallback(status) {
+  let lanUrl = '';
+  try {
+    const res = await fetch('/api/info');
+    if (res.ok) {
+      const data = await res.json();
+      if (data && Array.isArray(data.localIps) && data.localIps.length > 0 && data.port) {
+        const ip = data.localIps[0].address;
+        state.apiBaseUrl = `http://${ip}:${data.port}`;
+        lanUrl = getRoomUrl(state.room);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  el.routeModeLabel.textContent = 'Personal LAN (Fallback)';
+  const msg = escapeHtml((status && status.message) || 'Tunnel unavailable — LAN fallback active.');
+  el.networkLabel.innerHTML = `LAN Fallback (Same Wi-Fi) • ${msg} • <button type="button" id="retryTunnelBtn" class="link-btn">Retry Public Link</button>`;
+  if (lanUrl) {
+    el.lanLink.href = lanUrl;
+    el.lanLink.textContent = lanUrl;
+  } else {
+    el.lanLink.removeAttribute('href');
+    el.lanLink.textContent = '';
+  }
+  el.networkNote.classList.remove('hidden');
+
+  const retryBtn = document.getElementById('retryTunnelBtn');
+  if (retryBtn && window.warpdropDesktop && window.warpdropDesktop.retryTunnel) {
+    retryBtn.onclick = () => {
+      retryBtn.disabled = true;
+      retryBtn.textContent = 'Retrying...';
+      state.desktopStatusRetries = 0;
+      handleDesktopPublicStatus({
+        state: 'starting',
+        url: '',
+        message: 'Starting Public HTTPS tunnel...'
+      });
+      window.warpdropDesktop.retryTunnel().catch(() => {
+        scheduleDesktopStatusPoll();
+      });
+    };
+  }
+  if (el.copyLinkBtn) {
+    el.copyLinkBtn.disabled = false;
+    el.copyLinkBtn.classList.remove('hidden');
+  }
+  renderCodeDisplay();
+}
+
 function handleDesktopPublicStatus(status) {
   if (!status) return;
-  if (status.state === 'ready' && status.url) {
-    const cleanBase = status.url.replace(/\/+$/, '');
+  const st = String(status.state || '').toLowerCase();
+
+  if (st === 'ready' && status.url) {
+    clearDesktopStatusPoll();
+    state.desktopStatusRetries = 0;
+    state.serverOrigin = '';
+    const cleanBase = String(status.url).trim().replace(/\/+$/, '');
+    const isNewUrl = cleanBase !== state.lastReadyPublicUrl;
+    state.lastReadyPublicUrl = cleanBase;
     state.apiBaseUrl = cleanBase;
-    el.routeModeLabel.textContent = 'Public HTTPS / WebRTC';
+
+    const isPublicOrigin = cleanBase === PRODUCTION_ORIGIN;
+    el.routeModeLabel.textContent = isPublicOrigin ? 'Cloudflare / WebRTC' : 'Public HTTPS / WebRTC';
     el.networkLabel.textContent = 'Public HTTPS (Internet)';
     const fullUrl = getRoomUrl(state.room);
     el.lanLink.href = fullUrl;
@@ -1616,38 +2003,26 @@ function handleDesktopPublicStatus(status) {
       el.copyLinkBtn.classList.remove('hidden');
     }
     renderCodeDisplay();
-    showToast('Public HTTPS link ready — scan QR to connect');
+    if (isNewUrl && !isPublicOrigin) {
+      showToast('Public HTTPS link ready — scan QR to connect');
+    }
     return;
   }
 
-  if (status.state === 'error') {
+  if (st === 'error' || st === 'unavailable') {
+    clearDesktopStatusPoll();
+    state.desktopStatusRetries = 0;
     state.apiBaseUrl = '';
-    el.routeModeLabel.textContent = 'Personal LAN';
-    const msg = escapeHtml(status.message || 'Offline — LAN mode ready.');
-    el.networkLabel.innerHTML = `${msg} • <button type="button" id="retryTunnelBtn" class="link-btn">Retry Public Link</button>`;
-    el.lanLink.removeAttribute('href');
-    el.lanLink.textContent = '';
-    el.networkNote.classList.remove('hidden');
-    const retryBtn = document.getElementById('retryTunnelBtn');
-    if (retryBtn && window.warpdropDesktop && window.warpdropDesktop.retryTunnel) {
-      retryBtn.onclick = () => {
-        retryBtn.disabled = true;
-        retryBtn.textContent = 'Retrying...';
-        window.warpdropDesktop.retryTunnel().catch(() => {});
-      };
-    }
-    if (el.copyLinkBtn) {
-      el.copyLinkBtn.disabled = false;
-      el.copyLinkBtn.classList.remove('hidden');
-    }
-    renderCodeDisplay();
+    state.lastReadyPublicUrl = '';
+    loadDesktopLanFallback(status);
     return;
   }
 
-  // Starting / downloading / connecting / fallback: hide QR, CircleCode, and Copy Link until verified ready
+  // Starting / downloading / connecting: hide QR, CircleCode, and Copy Link until verified ready
   state.apiBaseUrl = '';
-  el.routeModeLabel.textContent = 'Starting Personal Server...';
-  el.networkLabel.textContent = status.message || 'Starting server & verifying link...';
+  state.lastReadyPublicUrl = '';
+  el.routeModeLabel.textContent = 'Starting Public HTTPS tunnel...';
+  el.networkLabel.textContent = status.message || 'Starting Public HTTPS tunnel...';
   el.lanLink.removeAttribute('href');
   el.lanLink.textContent = '';
   el.networkNote.classList.remove('hidden');
@@ -1658,19 +2033,51 @@ function handleDesktopPublicStatus(status) {
     el.copyLinkBtn.disabled = true;
     el.copyLinkBtn.classList.add('hidden');
   }
+  scheduleDesktopStatusPoll();
 }
 
 async function loadServerInfo() {
-  if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
-    try {
-      const current = await window.warpdropDesktop.getPublicStatus();
-      handleDesktopPublicStatus(current);
-      // Never let local /api/info overwrite an active or starting Personal tunnel with a LAN IP
-      if (current && current.state !== 'error') return;
-    } catch {
-      // ignore
+  installTauriDesktopShim();
+  if (isDesktopApp()) {
+    state.serverOrigin = '';
+    const isPublicHost = location.origin === PRODUCTION_ORIGIN;
+
+    if (isPublicHost) {
+      // Public mode in Desktop app: ALWAYS use the Public Cloudflare origin, never stale localStorage or LAN IP
+      clearDesktopStatusPoll();
+      handleDesktopPublicStatus({
+        state: 'ready',
+        url: location.origin,
+        message: 'Connected to Public server'
+      });
+      if (el.modePublicBtn && el.modePersonalBtn) {
+        el.modePublicBtn.classList.add('active');
+        el.modePersonalBtn.classList.remove('active');
+      }
+      return;
     }
-    if (state.apiBaseUrl) return;
+
+    // Personal mode in Desktop app (http://127.0.0.1:<port>): wait for tunnel status via IPC, never silently fall through to LAN IP
+    try {
+      if (window.warpdropDesktop && typeof window.warpdropDesktop.getPublicStatus === 'function') {
+        const current = await window.warpdropDesktop.getPublicStatus();
+        if (current) {
+          handleDesktopPublicStatus(current);
+          return;
+        }
+      }
+    } catch {
+      // IPC may still be initializing; show starting state and retry instead of leaking LAN IP
+    }
+
+    if (!state.apiBaseUrl) {
+      handleDesktopPublicStatus({
+        state: 'starting',
+        url: '',
+        message: 'Starting Public HTTPS tunnel...'
+      });
+    }
+    return;
   }
 
   // On native mobile apps (Capacitor), do not fetch localhost /api/info — it does not exist on the phone
@@ -1941,7 +2348,9 @@ function initEvents() {
   el.clearFeedBtn.addEventListener('click', () => {
     for (const t of state.transfers.values()) {
       if (t.url) URL.revokeObjectURL(t.url);
+      if (t.opfsName) removeOpfsEntry(t.opfsName);
     }
+    cleanupOpfsTemp();
     state.transfers.clear();
     state.feedOrder = [];
     el.feedList.innerHTML = '<div class="empty-inline empty-tall">No transfers yet</div>';
@@ -1959,8 +2368,25 @@ function initEvents() {
       el.modePersonalBtn.classList.toggle('active', isPersonal);
     };
 
-    if (window.warpdropDesktop && window.warpdropDesktop.getMode) {
-      window.warpdropDesktop.getMode().then(updateModeTabs).catch(() => {});
+    const callDesktopSetMode = (mode) => {
+      installTauriDesktopShim();
+      const desktop = window.warpdropDesktop;
+      const fn = desktop && (desktop.setMode || desktop.switchMode);
+      if (typeof fn === 'function') {
+        Promise.resolve(fn(mode)).catch((err) => {
+          showToast(`Failed to switch mode: ${(err && err.message) || err}`);
+        });
+        return true;
+      }
+      return false;
+    };
+
+    if (isDesktopApp()) {
+      // Immediately reflect current window origin, then reconcile with native desktop state
+      updateModeTabs(location.origin === PRODUCTION_ORIGIN ? 'public' : 'personal');
+      if (window.warpdropDesktop && window.warpdropDesktop.getMode) {
+        window.warpdropDesktop.getMode().then(updateModeTabs).catch(() => {});
+      }
     } else {
       const curOrigin = state.serverOrigin || location.origin;
       updateModeTabs(curOrigin !== PRODUCTION_ORIGIN ? 'personal' : 'public');
@@ -1968,8 +2394,10 @@ function initEvents() {
 
     el.modePublicBtn.addEventListener('click', () => {
       updateModeTabs('public');
-      if (window.warpdropDesktop && window.warpdropDesktop.switchMode) {
-        window.warpdropDesktop.switchMode('public');
+      if (isDesktopApp()) {
+        if (!callDesktopSetMode('public')) {
+          showToast('Desktop bridge initializing — please retry');
+        }
         return;
       }
       if (isNativeApp()) {
@@ -1980,9 +2408,11 @@ function initEvents() {
     });
 
     el.modePersonalBtn.addEventListener('click', () => {
-      if (window.warpdropDesktop && window.warpdropDesktop.switchMode) {
+      if (isDesktopApp()) {
         updateModeTabs('personal');
-        window.warpdropDesktop.switchMode('personal');
+        if (!callDesktopSetMode('personal')) {
+          showToast('Desktop bridge initializing — please retry');
+        }
         return;
       }
       const next = prompt('Enter your Personal / Self-Hosted WarpDrop URL:', state.serverOrigin || 'http://192.168.1.100:3000');
@@ -2093,6 +2523,8 @@ async function fetchLatestReleaseInfo() {
   return null;
 }
 
+let androidUpdaterListenerAttached = false;
+
 async function checkMobileAppUpdate() {
   if (!isNativeApp() || !el.updateBtn) return;
   try {
@@ -2113,11 +2545,7 @@ async function checkMobileAppUpdate() {
       if (ipa && ipa.browser_download_url) downloadUrl = ipa.browser_download_url;
     }
 
-    el.updateBtn.textContent = `Update v${latestVersion}`;
-    el.updateBtn.title = `Download WarpDrop v${latestVersion}`;
-    el.updateBtn.classList.remove('hidden');
-    el.updateBtn.classList.add('update-ready');
-    el.updateBtn.onclick = () => {
+    const openExternalFallback = () => {
       try {
         const a = document.createElement('a');
         a.href = downloadUrl;
@@ -2130,6 +2558,66 @@ async function checkMobileAppUpdate() {
         location.href = downloadUrl;
       }
     };
+
+    const apkUpdater = platform === 'android' && cap && cap.Plugins ? cap.Plugins.ApkUpdater : null;
+    const hasNativeUpdater = !!(apkUpdater && typeof apkUpdater.downloadAndInstall === 'function');
+
+    if (hasNativeUpdater && !androidUpdaterListenerAttached && typeof apkUpdater.addListener === 'function') {
+      androidUpdaterListenerAttached = true;
+      apkUpdater.addListener('downloadProgress', (p) => {
+        if (!el.updateBtn || !p) return;
+        if (p.state === 'downloading') {
+          el.updateBtn.textContent = `Downloading ${p.percent || 0}%`;
+        } else if (p.state === 'installing') {
+          el.updateBtn.textContent = 'Installing...';
+        }
+      });
+    }
+
+    el.updateBtn.textContent = `Update v${latestVersion}`;
+    el.updateBtn.title = hasNativeUpdater
+      ? `Download & install WarpDrop v${latestVersion}`
+      : `Download WarpDrop v${latestVersion}`;
+    el.updateBtn.classList.remove('hidden');
+    el.updateBtn.classList.add('update-ready');
+
+    let busyAndroidUpdate = false;
+    el.updateBtn.onclick = async () => {
+      if (!hasNativeUpdater) {
+        openExternalFallback();
+        return;
+      }
+      if (busyAndroidUpdate) return;
+      busyAndroidUpdate = true;
+      el.updateBtn.disabled = true;
+      el.updateBtn.textContent = 'Downloading 0%';
+      try {
+        const res = await apkUpdater.downloadAndInstall({ url: downloadUrl });
+        if (res && res.needsPermission) {
+          busyAndroidUpdate = false;
+          el.updateBtn.disabled = false;
+          el.updateBtn.textContent = `Install v${latestVersion}`;
+          showToast('Allow "Install unknown apps" for WarpDrop, then tap Install again', 5000);
+          return;
+        }
+        if (res && res.ok && res.installed) {
+          showToast('Launching Android installer...', 3500);
+          setTimeout(() => {
+            busyAndroidUpdate = false;
+            el.updateBtn.disabled = false;
+            el.updateBtn.textContent = `Update v${latestVersion}`;
+          }, 1500);
+          return;
+        }
+        throw new Error((res && res.error) || 'Update failed');
+      } catch {
+        busyAndroidUpdate = false;
+        el.updateBtn.disabled = false;
+        el.updateBtn.textContent = `Update v${latestVersion}`;
+        showToast('Download failed — opening browser', 3500);
+        openExternalFallback();
+      }
+    };
     showToast(`New version available: v${latestVersion}`, 4000);
   } catch {
     // offline or rate-limited
@@ -2139,6 +2627,8 @@ async function checkMobileAppUpdate() {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
+installTauriDesktopShim();
+cleanupOpfsTemp();
 state.room = getInitialRoom();
 sessionStorage.setItem('wd_room', state.room);
 initEvents();

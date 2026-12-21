@@ -245,16 +245,87 @@ function probeWebSocketPing(baseUrl, timeoutMs = 5000) {
   });
 }
 
-async function waitForTunnelReady(baseUrl, maxWaitMs = 60000) {
-  const deadline = Date.now() + maxWaitMs;
-  let attempt = 0;
+function probeDohDns(hostname, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const req = https.get(
+      `https://1.1.1.1/dns-query?name=${encodeURIComponent(hostname)}&type=A`,
+      { timeout: timeoutMs, headers: { Accept: 'application/dns-json' } },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            resolve({ ok: false, networkError: false });
+            return;
+          }
+          try {
+            const data = JSON.parse(body);
+            const hasAnswer = data && data.Status === 0 && Array.isArray(data.Answer) && data.Answer.length > 0;
+            resolve({ ok: hasAnswer, networkError: false });
+          } catch {
+            resolve({ ok: false, networkError: false });
+          }
+        });
+      }
+    );
+    req.on('error', () => resolve({ ok: false, networkError: true }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, networkError: true });
+    });
+  });
+}
 
-  while (Date.now() < deadline && !isShuttingDown && currentMode === 'personal') {
+async function waitForTunnelReady(baseUrl, maxWaitMs = 75000) {
+  const totalDeadline = Date.now() + maxWaitMs;
+  let hostname = '';
+  try {
+    hostname = new URL(baseUrl).hostname;
+  } catch {
+    hostname = '';
+  }
+
+  // Stage 1: Wait for Cloudflare 1.1.1.1 DoH DNS record BEFORE touching system DNS
+  // so we never poison the local Windows/router negative DNS cache with NXDOMAIN.
+  if (hostname) {
+    const stage1Deadline = Math.min(totalDeadline, Date.now() + 45000);
+    let dohAttempt = 0;
+    let networkErrorStreak = 0;
+    while (Date.now() < stage1Deadline && !isShuttingDown && currentMode === 'personal') {
+      dohAttempt++;
+      setPublicStatus({
+        state: 'connecting',
+        url: '',
+        message: `Waiting for Cloudflare edge DNS (attempt ${dohAttempt})...`
+      });
+
+      const dns = await probeDohDns(hostname, 4000);
+      if (isShuttingDown || currentMode !== 'personal') return false;
+      if (dns.ok) {
+        await new Promise((r) => setTimeout(r, 1000));
+        break;
+      }
+      if (dns.networkError) {
+        networkErrorStreak++;
+        if (networkErrorStreak >= 3) break; // 1.1.1.1 unreachable — fall through to system DNS
+      } else {
+        networkErrorStreak = 0;
+      }
+      if (Date.now() < stage1Deadline) {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  }
+
+  // Stage 2: Verify System DNS HTTPS /api/health + live WebSocket ping/pong
+  let attempt = 0;
+  while (Date.now() < totalDeadline && !isShuttingDown && currentMode === 'personal') {
     attempt++;
     setPublicStatus({
       state: 'connecting',
       url: '',
-      message: `Verifying HTTPS health (attempt ${attempt})...`
+      message: `Verifying public DNS & HTTPS (attempt ${attempt})...`
     });
 
     const healthOk = await probeHttpHealth(baseUrl, 4000);
@@ -273,8 +344,8 @@ async function waitForTunnelReady(baseUrl, maxWaitMs = 60000) {
       }
     }
 
-    if (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 700));
+    if (Date.now() < totalDeadline) {
+      await new Promise((r) => setTimeout(r, 1000));
     }
   }
   return false;

@@ -24,6 +24,8 @@ export class WarpRoom {
   constructor(state) {
     this.state = state;
     this.peers = new Map(); // peerId -> { id, name, deviceType, joinedAt, ws }
+    this.hostId = null;
+    this.banned = new Set();
   }
 
   async fetch(request) {
@@ -36,12 +38,33 @@ export class WarpRoom {
     const [client, server] = Object.values(pair);
     server.accept();
 
+    const xff = request.headers.get('x-forwarded-for') || '';
+    const clientIp =
+      (request.headers.get('cf-connecting-ip') || '').trim() ||
+      xff.split(',')[0].trim() ||
+      '';
+    const userAgent = request.headers.get('user-agent') || '';
+
     const peer = {
       id: randomPeerId(),
       name: 'Device',
       deviceType: 'desktop',
+      clientId: '',
+      clientIp,
+      userAgent,
+      fingerprint: '',
       joinedAt: Date.now(),
       ws: server
+    };
+
+    const closeKickedLater = (targetWs) => {
+      setTimeout(() => {
+        try {
+          targetWs.close(4001, 'Kicked');
+        } catch {
+          // ignore
+        }
+      }, 80);
     };
 
     const serialize = (p) => ({
@@ -51,11 +74,29 @@ export class WarpRoom {
       joinedAt: p.joinedAt
     });
 
-    const removePeer = () => {
-      if (!this.peers.has(peer.id)) return;
-      this.peers.delete(peer.id);
+    const pickNextHost = () => {
+      let best = null;
+      for (const candidate of this.peers.values()) {
+        if (!best || candidate.joinedAt < best.joinedAt) {
+          best = candidate;
+        }
+      }
+      return best ? best.id : null;
+    };
+
+    const removePeer = (targetPeer = peer, kicked = false) => {
+      if (!this.peers.has(targetPeer.id)) return;
+      this.peers.delete(targetPeer.id);
+      if (this.peers.size === 0) {
+        this.hostId = null;
+        this.banned.clear();
+      } else if (!this.hostId || this.hostId === targetPeer.id || !this.peers.has(this.hostId)) {
+        this.hostId = pickNextHost();
+      }
+      const payload = { type: 'peer-left', peerId: targetPeer.id, hostId: this.hostId };
+      if (kicked) payload.kicked = true;
       for (const other of this.peers.values()) {
-        sendJson(other.ws, { type: 'peer-left', peerId: peer.id });
+        sendJson(other.ws, payload);
       }
     };
 
@@ -105,12 +146,25 @@ export class WarpRoom {
           break;
 
         case 'join': {
+          const roomName = normalizeRoom(msg.room);
+          const cleanName = String(msg.deviceName || 'Device').trim().slice(0, 40) || 'Device';
+          const cleanType = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+          const cleanClientId = String(msg.clientId || '').trim().slice(0, 64);
+          const fingerprint = `${peer.clientIp}|${peer.userAgent}|${cleanName}|${cleanType}`;
+          if (this.banned.has(fingerprint) || (cleanClientId && this.banned.has(`cid:${cleanClientId}`))) {
+            sendJson(server, { type: 'kicked', room: roomName, message: 'You were removed from this room' });
+            sendJson(server, { type: 'error', message: 'You were removed from this room' });
+            closeKickedLater(server);
+            return;
+          }
           if (!this.peers.has(peer.id) && this.peers.size >= MAX_PEERS_PER_ROOM) {
             sendJson(server, { type: 'error', message: 'Room is full' });
             return;
           }
-          peer.name = String(msg.deviceName || 'Device').slice(0, 40);
-          peer.deviceType = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+          peer.name = cleanName;
+          peer.deviceType = cleanType;
+          peer.clientId = cleanClientId;
+          peer.fingerprint = fingerprint;
           peer.joinedAt = Date.now();
 
           const existing = Array.from(this.peers.values())
@@ -119,11 +173,15 @@ export class WarpRoom {
 
           const isNew = !this.peers.has(peer.id);
           this.peers.set(peer.id, peer);
+          if (!this.hostId || !this.peers.has(this.hostId)) {
+            this.hostId = peer.id;
+          }
 
           sendJson(server, {
             type: 'joined',
             room: normalizeRoom(msg.room),
             peerId: peer.id,
+            hostId: this.hostId,
             peers: existing
           });
 
@@ -151,14 +209,33 @@ export class WarpRoom {
           break;
         }
 
+        case 'kick': {
+          if (peer.id !== this.hostId) {
+            sendJson(server, { type: 'error', message: 'Only the room host can kick devices' });
+            return;
+          }
+          const target = msg.target && this.peers.get(msg.target);
+          if (!target || target.id === peer.id) return;
+          if (target.fingerprint) this.banned.add(target.fingerprint);
+          if (target.clientId) this.banned.add(`cid:${target.clientId}`);
+          sendJson(target.ws, {
+            type: 'kicked',
+            room: normalizeRoom(msg.room),
+            by: peer.name
+          });
+          removePeer(target, true);
+          closeKickedLater(target.ws);
+          break;
+        }
+
         case 'leave':
-          removePeer();
+          removePeer(peer);
           break;
       }
     });
 
-    server.addEventListener('close', removePeer);
-    server.addEventListener('error', removePeer);
+    server.addEventListener('close', () => removePeer(peer));
+    server.addEventListener('error', () => removePeer(peer));
 
     return new Response(null, { status: 101, webSocket: client });
   }

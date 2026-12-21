@@ -54,6 +54,70 @@ jobs:
             dist-desktop/*.blockmap
           if-no-files-found: error
 
+  build-windows-lowram:
+    name: Windows Low-RAM Edition (Tauri + Go .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (SHA-256 repo compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.ref }}"
+          git checkout --force FETCH_HEAD
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync version from git tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="1.2.0"
+          fi
+          echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
+          sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
+          sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${VER}\"/" src-tauri/tauri.conf.json || true
+          sed -i "s/^version = \"[^\"]*\"/version = \"${VER}\"/" src-tauri/Cargo.toml || true
+
+      - name: Build Go Personal server
+        shell: bash
+        run: |
+          mkdir -p dist-go
+          cd server-go
+          windres -i warpdrop-server.rc -O coff -o rsrc_windows_amd64.syso || true
+          go build -ldflags="-s -w" -o ../dist-go/warpdrop-server.exe .
+
+      - name: Build Tauri v2 desktop binary
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Package Windows Low-RAM portable zip
+        shell: pwsh
+        run: |
+          $stage = "dist-lowram/WarpDrop-LowRAM"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Force "src-tauri/target/release/warpdrop.exe" "$stage/WarpDrop.exe"
+          Copy-Item -Force "dist-go/warpdrop-server.exe" "$stage/warpdrop-server.exe"
+          Copy-Item -Recurse -Force "public" "$stage/public"
+          $zipPath = "dist-lowram/WarpDrop-$env:BUILD_VER-win-x64-lowram-portable.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+
+      - name: Upload Windows Low-RAM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpdrop-windows-lowram
+          path: dist-lowram/*.zip
+          if-no-files-found: error
+
   build-linux:
     name: Linux Desktop (.AppImage / .deb)
     runs-on: ubuntu-latest
@@ -96,6 +160,71 @@ jobs:
           path: |
             dist-desktop/*.AppImage
             dist-desktop/*.deb
+          if-no-files-found: error
+
+  build-linux-lowram:
+    name: Linux Low-RAM Edition (Tauri + Go .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repo compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.ref }}"
+          git checkout --force FETCH_HEAD
+
+      - name: Install Tauri Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sync version from git tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="1.2.0"
+          fi
+          echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
+          sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
+          sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${VER}\"/" src-tauri/tauri.conf.json || true
+          sed -i "s/^version = \"[^\"]*\"/version = \"${VER}\"/" src-tauri/Cargo.toml || true
+
+      - name: Build Go Personal server
+        run: |
+          mkdir -p dist-go
+          cd server-go && go build -ldflags="-s -w" -o ../dist-go/warpdrop-server .
+
+      - name: Build Tauri v2 desktop binary
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Package Linux Low-RAM tar.gz
+        run: |
+          STAGE="dist-lowram/WarpDrop-LowRAM"
+          mkdir -p "$STAGE"
+          cp src-tauri/target/release/warpdrop "$STAGE/warpdrop"
+          cp dist-go/warpdrop-server "$STAGE/warpdrop-server"
+          cp -r public "$STAGE/public"
+          chmod +x "$STAGE/warpdrop" "$STAGE/warpdrop-server"
+          tar -C dist-lowram -czf "dist-lowram/WarpDrop-${BUILD_VER}-linux-x64-lowram.tar.gz" WarpDrop-LowRAM
+
+      - name: Upload Linux Low-RAM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpdrop-linux-lowram
+          path: dist-lowram/*.tar.gz
           if-no-files-found: error
 
   build-macos:
@@ -223,6 +352,22 @@ jobs:
           if [ -f "$MANIFEST" ] && ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
             sed -i 's|<application|<application android:usesCleartextTraffic="true"|' "$MANIFEST"
           fi
+          if [ -f "$MANIFEST" ] && ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application|' "$MANIFEST"
+          fi
+          # Ensure FileProvider can expose cached APK updates
+          FILE_PATHS="android/app/src/main/res/xml/file_paths.xml"
+          mkdir -p "$(dirname "$FILE_PATHS")"
+          if [ ! -f "$FILE_PATHS" ]; then
+            printf '<?xml version="1.0" encoding="utf-8"?>\n<paths xmlns:android="http://schemas.android.com/apk/res/android">\n    <external-path name="my_images" path="." />\n    <cache-path name="cache" path="." />\n</paths>\n' > "$FILE_PATHS"
+          elif ! grep -q "<cache-path" "$FILE_PATHS"; then
+            sed -i 's|</paths>|    <cache-path name="cache" path="." />\n</paths>|' "$FILE_PATHS"
+          fi
+          # Copy custom in-app APK auto-updater plugin & MainActivity registration
+          JAVA_DIR="android/app/src/main/java/com/minta1234/WarpDrop"
+          mkdir -p "$JAVA_DIR"
+          cp scripts/android/ApkUpdaterPlugin.java "$JAVA_DIR/ApkUpdaterPlugin.java"
+          cp scripts/android/MainActivity.java "$JAVA_DIR/MainActivity.java"
           npx cap sync android
 
       - name: Configure consistent Android signing keystore
@@ -330,11 +475,13 @@ jobs:
       always() &&
       startsWith(github.ref, 'refs/tags/v') &&
       (needs.build-windows.result == 'success' ||
+       needs.build-windows-lowram.result == 'success' ||
        needs.build-linux.result == 'success' ||
+       needs.build-linux-lowram.result == 'success' ||
        needs.build-android.result == 'success' ||
        needs.build-macos.result == 'success' ||
        needs.build-ios.result == 'success')
-    needs: [build-windows, build-linux, build-macos, build-android, build-ios]
+    needs: [build-windows, build-windows-lowram, build-linux, build-linux-lowram, build-macos, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -353,5 +500,6 @@ jobs:
             release-assets/*.deb
             release-assets/*.dmg
             release-assets/*.zip
+            release-assets/*.tar.gz
             release-assets/*.apk
             release-assets/*.ipa

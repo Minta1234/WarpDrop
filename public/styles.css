@@ -572,6 +572,33 @@ textarea:focus {
   color: var(--warn);
 }
 
+.peer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.peer-kick-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1.4;
+  transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
+}
+
+.peer-kick-btn:hover {
+  color: #dc2626;
+  border-color: #dc2626;
+  background: rgba(220, 38, 38, 0.08);
+}
+
 .badge-connecting {
   background: var(--surface);
   color: var(--ink-3);
@@ -679,6 +706,19 @@ textarea:focus {
 
 .feed-item.sent {
   border-left: 3px solid var(--ink);
+}
+
+.feed-del-btn {
+  padding: 4px 8px;
+  line-height: 1;
+  font-size: 0.9rem;
+  color: var(--ink-2);
+}
+
+.feed-del-btn:hover {
+  color: #dc2626;
+  border-color: #dc2626;
+  background: rgba(220, 38, 38, 0.08);
 }
 
 .feed-top {
