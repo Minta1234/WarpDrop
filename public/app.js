@@ -356,6 +356,10 @@ function isNativeApp() {
 }
 
 function loadSavedServerOrigin() {
+  // Desktop App always talks directly to the origin loaded in its window
+  if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
+    return '';
+  }
   try {
     const saved = localStorage.getItem('wd_server_origin') || '';
     if (/^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
@@ -1472,10 +1476,14 @@ function handleDesktopPublicStatus(status) {
     showToast('Public HTTPS link ready — scan QR to connect');
     return;
   }
-  el.networkLabel.textContent = status.message || 'Starting public link...';
+  // Reset any stale production URL while Personal tunnel is starting
+  state.apiBaseUrl = '';
+  el.routeModeLabel.textContent = 'Personal LAN / Starting Tunnel';
+  el.networkLabel.textContent = status.message || 'Starting personal server...';
   el.lanLink.removeAttribute('href');
   el.lanLink.textContent = '';
   el.networkNote.classList.remove('hidden');
+  renderCodeDisplay();
 }
 
 async function loadServerInfo() {

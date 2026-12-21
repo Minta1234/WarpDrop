@@ -348,6 +348,13 @@ async function activateMode(mode) {
   }
 
   // Personal (self-hosted local server + auto public HTTPS tunnel)
+  killTunnelProcess();
+  if (localPort) {
+    await stopServer();
+    localPort = 0;
+  }
+  setPublicStatus({ state: 'starting', url: '', message: 'Starting personal server & public link...' });
+
   let info;
   try {
     info = await startServer(Number(process.env.PORT) || 3000, '0.0.0.0');
