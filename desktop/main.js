@@ -272,7 +272,20 @@ function createWindow(url) {
 
 ipcMain.handle('warpdrop:get-public-status', () => publicStatus);
 
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotLock) return;
   if (EXTERNAL_URL) {
     setPublicStatus({ state: 'ready', url: EXTERNAL_URL, message: 'Connected to remote server' });
     createWindow(EXTERNAL_URL);

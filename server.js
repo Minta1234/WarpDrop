@@ -155,6 +155,9 @@ const wss = new WebSocketServer({
   maxPayload: 32 * 1024 * 1024 // 32 MB max frame for fast binary relay chunks
 });
 
+// Prevent unhandled 'error' events when underlying HTTP server hits EADDRINUSE
+wss.on('error', () => {});
+
 function removePeer(peer) {
   if (!peer.roomId) return;
   const room = rooms.get(peer.roomId);
