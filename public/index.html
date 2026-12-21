@@ -23,16 +23,22 @@
   <div class="shell">
     <!-- Top Bar -->
     <header class="topbar">
-      <a class="brand" href="/">
-        <span class="brand-mark" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3v12"/>
-            <path d="m7 10 5 5 5-5"/>
-            <path d="M5 20h14"/>
-          </svg>
-        </span>
-        <span class="brand-name">WarpDrop</span>
-      </a>
+      <div class="brand-group">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v12"/>
+              <path d="m7 10 5 5 5-5"/>
+              <path d="M5 20h14"/>
+            </svg>
+          </span>
+          <span class="brand-name">WarpDrop</span>
+        </a>
+        <div class="tabs mode-tabs" role="tablist" aria-label="Server mode">
+          <button id="modePublicBtn" class="tab active" type="button" title="Public server (warpdrop.minta1234.com)">Public</button>
+          <button id="modePersonalBtn" class="tab" type="button" title="Personal / self-hosted server">Personal</button>
+        </div>
+      </div>
 
       <div class="topbar-right">
         <button id="updateBtn" class="chip chip-btn hidden" type="button" title="Download latest update">Update</button>

@@ -15,6 +15,7 @@ let mainWindow = null;
 let tunnelProc = null;
 let isShuttingDown = false;
 let localPort = 0;
+let currentMode = EXTERNAL_URL ? 'public' : 'personal';
 
 let publicStatus = {
   state: 'starting', // 'starting' | 'downloading' | 'connecting' | 'ready' | 'fallback' | 'error'
@@ -320,7 +321,49 @@ function createWindow(url) {
 }
 
 ipcMain.handle('warpdrop:get-public-status', () => publicStatus);
+ipcMain.handle('warpdrop:get-mode', () => currentMode);
 ipcMain.handle('warpdrop:get-version', () => app.getVersion());
+
+async function activateMode(mode) {
+  const target = mode === 'personal' ? 'personal' : 'public';
+  currentMode = target;
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL(
+      buildSplashDataUrl(target === 'personal' ? 'Starting personal server...' : 'Connecting to Public server...')
+    );
+  }
+
+  if (target === 'public') {
+    killTunnelProcess();
+    if (localPort) {
+      await stopServer();
+      localPort = 0;
+    }
+    setPublicStatus({ state: 'ready', url: PRODUCTION_URL, message: 'Connected to Public server' });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.loadURL(PRODUCTION_URL);
+    }
+    return { mode: currentMode, url: PRODUCTION_URL };
+  }
+
+  // Personal (self-hosted local server + auto public HTTPS tunnel)
+  let info;
+  try {
+    info = await startServer(Number(process.env.PORT) || 3000, '0.0.0.0');
+  } catch {
+    info = await startServer(0, '0.0.0.0');
+  }
+  localPort = info.port;
+  const localUrl = `http://127.0.0.1:${localPort}`;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL(localUrl);
+  }
+  startPublicTunnel(localPort);
+  return { mode: currentMode, url: localUrl };
+}
+
+ipcMain.handle('warpdrop:switch-mode', (_event, mode) => activateMode(mode));
 ipcMain.handle('warpdrop:open-external', (_event, targetUrl) => {
   if (typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)) {
     shell.openExternal(targetUrl);

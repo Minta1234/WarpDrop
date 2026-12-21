@@ -58,6 +58,8 @@ const state = {
 // DOM Refs
 // ---------------------------------------------------------------------------
 const el = {
+  modePublicBtn: document.getElementById('modePublicBtn'),
+  modePersonalBtn: document.getElementById('modePersonalBtn'),
   updateBtn: document.getElementById('updateBtn'),
   themeBtn: document.getElementById('themeBtn'),
   deviceNameBtn: document.getElementById('deviceNameBtn'),
@@ -1756,6 +1758,57 @@ function initEvents() {
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  if (el.modePublicBtn && el.modePersonalBtn) {
+    const updateModeTabs = (mode) => {
+      const isPersonal = mode === 'personal';
+      el.modePublicBtn.classList.toggle('active', !isPersonal);
+      el.modePersonalBtn.classList.toggle('active', isPersonal);
+    };
+
+    if (window.warpdropDesktop && window.warpdropDesktop.getMode) {
+      window.warpdropDesktop.getMode().then(updateModeTabs).catch(() => {});
+    } else {
+      const curOrigin = state.serverOrigin || location.origin;
+      updateModeTabs(curOrigin !== PRODUCTION_ORIGIN ? 'personal' : 'public');
+    }
+
+    el.modePublicBtn.addEventListener('click', () => {
+      updateModeTabs('public');
+      if (window.warpdropDesktop && window.warpdropDesktop.switchMode) {
+        window.warpdropDesktop.switchMode('public');
+        return;
+      }
+      if (isNativeApp()) {
+        switchRoom(state.room, false, PRODUCTION_ORIGIN);
+      } else if (location.origin !== PRODUCTION_ORIGIN) {
+        location.href = `${PRODUCTION_ORIGIN}/join/${state.room}`;
+      }
+    });
+
+    el.modePersonalBtn.addEventListener('click', () => {
+      if (window.warpdropDesktop && window.warpdropDesktop.switchMode) {
+        updateModeTabs('personal');
+        window.warpdropDesktop.switchMode('personal');
+        return;
+      }
+      const next = prompt('Enter your Personal / Self-Hosted WarpDrop URL:', state.serverOrigin || 'http://192.168.1.100:3000');
+      if (!next || !next.trim()) return;
+      const parsed = parseTargetFromInput(next.trim().startsWith('http') ? next.trim() : `http://${next.trim()}`);
+      if (parsed && parsed.origin) {
+        updateModeTabs('personal');
+        switchRoom(parsed.room || state.room, false, parsed.origin);
+      } else {
+        try {
+          const u = new URL(next.trim().startsWith('http') ? next.trim() : `http://${next.trim()}`);
+          updateModeTabs('personal');
+          switchRoom(state.room, false, u.origin);
+        } catch {
+          showToast('Invalid server URL');
+        }
+      }
+    });
   }
 
   if (window.warpdropDesktop && window.warpdropDesktop.onPublicStatus) {

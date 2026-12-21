@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('warpdropDesktop', {
   isDesktop: true,
   getAppVersion: () => ipcRenderer.invoke('warpdrop:get-version'),
+  getMode: () => ipcRenderer.invoke('warpdrop:get-mode'),
+  switchMode: (mode) => ipcRenderer.invoke('warpdrop:switch-mode', mode),
   getPublicStatus: () => ipcRenderer.invoke('warpdrop:get-public-status'),
   checkForUpdates: () => ipcRenderer.invoke('warpdrop:check-updates'),
   openExternal: (url) => ipcRenderer.invoke('warpdrop:open-external', url),

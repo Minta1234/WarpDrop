@@ -78,6 +78,17 @@ html, body {
   border-bottom: 1px solid var(--line);
 }
 
+.brand-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mode-tabs .tab {
+  padding: 3px 9px;
+  font-size: 0.72rem;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;
@@ -940,6 +951,10 @@ textarea:focus {
 
   .brand-name {
     font-size: 0.96rem;
+  }
+
+  .mode-tabs {
+    display: none;
   }
 
   .topbar-right {
