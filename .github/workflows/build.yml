@@ -181,6 +181,11 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Configure consistent Android signing keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          cp android-signing/warpdrop-debug.keystore "$HOME/.android/debug.keystore"
+
       - name: Build Android APK (Debug / Sideload-ready)
         working-directory: android
         run: |
