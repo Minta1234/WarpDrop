@@ -347,12 +347,50 @@ wss.on('connection', (ws) => {
 
 wss.on('close', () => clearInterval(heartbeat));
 
-server.listen(PORT, HOST, () => {
-  const ips = getLocalIPv4Addresses();
-  console.log(`\n  WarpDrop server ready!`);
-  console.log(`  Local:   http://localhost:${PORT}`);
-  for (const item of ips) {
-    console.log(`  Network: http://${item.address}:${PORT}  (${item.name})`);
-  }
-  console.log('');
-});
+function startServer(port = PORT, host = HOST) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => reject(err);
+    server.once('error', onError);
+    server.listen(port, host, () => {
+      server.removeListener('error', onError);
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      const ips = getLocalIPv4Addresses();
+      console.log(`\n  WarpDrop server ready!`);
+      console.log(`  Local:   http://localhost:${actualPort}`);
+      for (const item of ips) {
+        console.log(`  Network: http://${item.address}:${actualPort}  (${item.name})`);
+      }
+      console.log('');
+      resolve({ server, wss, port: actualPort, localIps: ips });
+    });
+  });
+}
+
+function stopServer() {
+  return new Promise((resolve) => {
+    clearInterval(heartbeat);
+    try {
+      for (const client of wss.clients) {
+        try { client.terminate(); } catch {}
+      }
+      wss.close();
+    } catch {}
+    if (!server.listening) {
+      resolve();
+      return;
+    }
+    server.close(() => resolve());
+    // Force exit fallback after 1.5s so app never hangs on quit
+    setTimeout(resolve, 1500);
+  });
+}
+
+module.exports = { startServer, stopServer };
+
+if (require.main === module) {
+  startServer(PORT, HOST).catch((err) => {
+    console.error('Failed to start WarpDrop server:', err);
+    process.exit(1);
+  });
+}

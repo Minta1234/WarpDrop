@@ -1296,7 +1296,38 @@ function switchRoom(newRoom, pushUrl = true) {
   }
 }
 
+function handleDesktopPublicStatus(status) {
+  if (!status) return;
+  if (status.state === 'ready' && status.url) {
+    const cleanBase = status.url.replace(/\/+$/, '');
+    state.apiBaseUrl = cleanBase;
+    el.routeModeLabel.textContent = 'Public HTTPS / WebRTC';
+    el.networkLabel.textContent = 'Public HTTPS (Internet)';
+    const fullUrl = getRoomUrl(state.room);
+    el.lanLink.href = fullUrl;
+    el.lanLink.textContent = fullUrl;
+    el.networkNote.classList.remove('hidden');
+    renderCodeDisplay();
+    showToast('Public HTTPS link ready — scan QR to connect');
+    return;
+  }
+  el.networkLabel.textContent = status.message || 'Starting public link...';
+  el.lanLink.removeAttribute('href');
+  el.lanLink.textContent = '';
+  el.networkNote.classList.remove('hidden');
+}
+
 async function loadServerInfo() {
+  if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
+    try {
+      const current = await window.warpdropDesktop.getPublicStatus();
+      handleDesktopPublicStatus(current);
+    } catch {
+      // ignore
+    }
+    if (state.apiBaseUrl) return;
+  }
+
   try {
     const res = await fetch('/api/info');
     if (!res.ok) return;
@@ -1525,6 +1556,10 @@ function initEvents() {
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  if (window.warpdropDesktop && window.warpdropDesktop.onPublicStatus) {
+    window.warpdropDesktop.onPublicStatus(handleDesktopPublicStatus);
   }
 }
 
