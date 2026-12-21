@@ -355,6 +355,12 @@ function isNativeApp() {
   return !!(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
 }
 
+function isEphemeralTunnel(origin) {
+  return /\.(trycloudflare\.com|lhr\.life|loca\.lt)$/i.test((() => {
+    try { return new URL(origin).hostname; } catch { return ''; }
+  })());
+}
+
 function loadSavedServerOrigin() {
   // Desktop App always talks directly to the origin loaded in its window
   if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
@@ -362,7 +368,15 @@ function loadSavedServerOrigin() {
   }
   try {
     const saved = localStorage.getItem('wd_server_origin') || '';
-    if (/^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(saved)) {
+      const clean = saved.replace(/\/+$/, '');
+      // Never permanently lock mobile app to a temporary Quick Tunnel that dies on restart
+      if (isEphemeralTunnel(clean)) {
+        localStorage.removeItem('wd_server_origin');
+      } else {
+        return clean;
+      }
+    }
   } catch {
     // ignore
   }
@@ -1433,11 +1447,31 @@ function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
   const originChanged = Boolean(cleanOrigin && cleanOrigin !== state.serverOrigin);
   if (originChanged) {
     state.serverOrigin = cleanOrigin;
-    try { localStorage.setItem('wd_server_origin', cleanOrigin); } catch {}
-    el.networkLabel.textContent = 'Connected Server';
-    el.lanLink.href = `${cleanOrigin}/join/${clean}`;
-    el.lanLink.textContent = cleanOrigin;
+    try {
+      if (isEphemeralTunnel(cleanOrigin)) {
+        localStorage.removeItem('wd_server_origin');
+      } else {
+        localStorage.setItem('wd_server_origin', cleanOrigin);
+      }
+    } catch {}
+  }
+
+  if (state.serverOrigin) {
+    const isCustom = state.serverOrigin !== PRODUCTION_ORIGIN;
+    el.networkLabel.innerHTML = isCustom
+      ? `Connected Server • <button type="button" id="resetPublicBtn" class="link-btn">Use Public</button>`
+      : `Connected Server`;
+    el.lanLink.href = `${state.serverOrigin}/join/${clean}`;
+    el.lanLink.textContent = `${state.serverOrigin} (${clean})`;
     el.networkNote.classList.remove('hidden');
+    const resetBtn = document.getElementById('resetPublicBtn');
+    if (resetBtn) {
+      resetBtn.onclick = () => {
+        try { localStorage.removeItem('wd_server_origin'); } catch {}
+        switchRoom(state.room, false, PRODUCTION_ORIGIN);
+        showToast('Switched to Public server');
+      };
+    }
   }
 
   const changed = clean !== state.room || originChanged;
