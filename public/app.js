@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -35,12 +35,6 @@ function isDesktopApp() {
 // Expose Electron-compatible bridge when running inside Tauri v2 (ultra-low-RAM shell)
 function installTauriDesktopShim() {
   if (window.warpdropDesktop && window.warpdropDesktop.isDesktop) {
-    // Ensure both setMode and switchMode aliases are always available
-    if (typeof window.warpdropDesktop.switchMode === 'function' && typeof window.warpdropDesktop.setMode !== 'function') {
-      window.warpdropDesktop.setMode = window.warpdropDesktop.switchMode;
-    } else if (typeof window.warpdropDesktop.setMode === 'function' && typeof window.warpdropDesktop.switchMode !== 'function') {
-      window.warpdropDesktop.switchMode = window.warpdropDesktop.setMode;
-    }
     return;
   }
   const tauri = window.__TAURI__;
