@@ -1,4 +1,4 @@
-const CACHE_NAME = 'warpdrop-v2';
+const CACHE_NAME = 'warpdrop-v3';
 const SHELL_ASSETS = [
   '/',
   '/index.html',

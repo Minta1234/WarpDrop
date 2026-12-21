@@ -307,9 +307,12 @@ html, body {
 
 .code-box.code-circle {
   border-radius: 50%;
+  overflow: hidden;
+  padding: 6px;
 }
 
-.code-box canvas {
+.code-box canvas,
+.code-box svg {
   width: 100%;
   height: 100%;
   display: block;

@@ -10,7 +10,6 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const CIRCLECODE_DIR = path.join(__dirname, 'node_modules', '@axphia', 'circlecode');
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -100,19 +99,6 @@ const server = http.createServer((req, res) => {
       localIps: getLocalIPv4Addresses(),
       rooms: rooms.size
     }));
-    return;
-  }
-
-  // Serve CircleCode directly from node_modules
-  if (pathname.startsWith('/vendor/circlecode/')) {
-    const rel = pathname.slice('/vendor/circlecode/'.length);
-    const filePath = getSafeFilePath(CIRCLECODE_DIR, rel);
-    if (!filePath) {
-      res.writeHead(403);
-      res.end('Forbidden');
-      return;
-    }
-    serveFile(res, filePath, 'public, max-age=86400');
     return;
   }
 

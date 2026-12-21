@@ -1,6 +1,6 @@
 import {
   buildModel,
-  renderToCanvas,
+  renderToSVG,
   scanImageData
 } from '/vendor/circlecode/index.js';
 
@@ -280,21 +280,25 @@ function renderQRCode() {
 
 function renderCircleCode() {
   if (!state.room) return;
-  const payload = state.payloadMode === 'url'
-    ? getRoomUrl(state.room)
-    : `WD:${state.room}`;
-  const rings = state.payloadMode === 'url' ? 8 : 6;
-  const model = buildModel(payload, { rings, density: 0.35 });
-  const ctx = el.circleCanvas.getContext('2d');
-
-  renderToCanvas(model, ctx, el.circleCanvas.width, {
-    style: state.circleStyle,
-    dark: '#141413',
-    light: '#e4e4df',
-    bg: '#ffffff',
-    center: { text: 'WD' },
-    centerBg: '#141413'
-  });
+  try {
+    const payload = state.payloadMode === 'url'
+      ? getRoomUrl(state.room)
+      : `WD:${state.room}`;
+    const rings = state.payloadMode === 'url' ? 8 : 6;
+    const model = buildModel(payload, { rings, density: 0.35 });
+    const svg = renderToSVG(model, {
+      style: state.circleStyle,
+      dark: '#141413',
+      light: '#e4e4df',
+      bg: '#ffffff',
+      center: 'WD',
+      centerBg: '#141413'
+    });
+    el.circleWrap.innerHTML = svg;
+  } catch (err) {
+    console.error('CircleCode render error:', err);
+    el.circleWrap.textContent = 'CircleCode error';
+  }
 
   el.styleLoncle.classList.toggle('active', state.circleStyle === 'loncle');
   el.styleCircle.classList.toggle('active', state.circleStyle === 'circle');
