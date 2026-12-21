@@ -160,6 +160,17 @@ html, body {
   border-color: var(--line-strong);
 }
 
+.update-ready {
+  background: var(--solid-bg);
+  color: var(--solid-ink);
+  border-color: var(--solid-bg);
+  font-weight: 600;
+}
+
+.update-ready:hover {
+  opacity: 0.9;
+}
+
 .chip-icon {
   display: inline-flex;
   color: var(--ink-2);

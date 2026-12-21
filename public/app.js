@@ -1825,12 +1825,13 @@ function initEvents() {
 
   if (window.warpdropDesktop && window.warpdropDesktop.onUpdateAvailable) {
     let busyUpdating = false;
-    window.warpdropDesktop.onUpdateAvailable((info) => {
+    const renderUpdateButton = (info) => {
       if (!info || !info.hasUpdate || !el.updateBtn) return;
       const label = info.isPortable ? 'Portable' : 'Install';
       el.updateBtn.textContent = `Update v${info.latestVersion}`;
       el.updateBtn.title = `Download & ${label} WarpDrop v${info.latestVersion}`;
       el.updateBtn.classList.remove('hidden');
+      el.updateBtn.classList.add('update-ready');
       el.updateBtn.onclick = async () => {
         if (busyUpdating) return;
         if (info.canAutoInstall && window.warpdropDesktop.downloadAndInstallUpdate) {
@@ -1849,8 +1850,18 @@ function initEvents() {
           window.warpdropDesktop.openExternal(info.downloadUrl || info.releaseUrl);
         }
       };
+    };
+
+    window.warpdropDesktop.onUpdateAvailable((info) => {
+      if (!info || !info.hasUpdate) return;
+      renderUpdateButton(info);
       showToast(`New version available: v${info.latestVersion}`, 4000);
     });
+
+    // Actively check immediately on page load so updates are never missed
+    if (window.warpdropDesktop.checkForUpdates) {
+      window.warpdropDesktop.checkForUpdates().then(renderUpdateButton).catch(() => {});
+    }
   }
 
   if (window.warpdropDesktop && window.warpdropDesktop.onUpdateProgress) {

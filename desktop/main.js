@@ -16,6 +16,7 @@ let tunnelProc = null;
 let isShuttingDown = false;
 let localPort = 0;
 let currentMode = EXTERNAL_URL ? 'public' : 'personal';
+let latestUpdateInfo = null;
 
 let publicStatus = {
   state: 'starting', // 'starting' | 'downloading' | 'connecting' | 'ready' | 'fallback' | 'error'
@@ -312,6 +313,9 @@ function createWindow(url) {
   mainWindow.webContents.on('did-finish-load', () => {
     if (!mainWindow.isDestroyed()) {
       mainWindow.webContents.send('warpdrop:public-status', publicStatus);
+      if (latestUpdateInfo && latestUpdateInfo.hasUpdate) {
+        mainWindow.webContents.send('warpdrop:update-available', latestUpdateInfo);
+      }
     }
   });
 
@@ -455,6 +459,7 @@ async function checkForUpdates() {
       canAutoInstall: process.platform === 'win32' && /\.exe$/i.test(downloadUrl),
       releaseUrl: release.html_url
     };
+    latestUpdateInfo = result;
     if (hasUpdate && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('warpdrop:update-available', result);
     }
