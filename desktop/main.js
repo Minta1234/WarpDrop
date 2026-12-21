@@ -17,6 +17,7 @@ let isShuttingDown = false;
 let localPort = 0;
 let currentMode = EXTERNAL_URL ? 'public' : 'personal';
 let latestUpdateInfo = null;
+let isShowingSplash = false;
 
 let publicStatus = {
   state: 'starting', // 'starting' | 'downloading' | 'connecting' | 'ready' | 'fallback' | 'error'
@@ -24,10 +25,36 @@ let publicStatus = {
   message: 'Starting server...'
 };
 
+function updateSplashMessage(text) {
+  if (!isShowingSplash || !mainWindow || mainWindow.isDestroyed() || !text) return;
+  const safe = JSON.stringify(String(text));
+  mainWindow.webContents.executeJavaScript(
+    `(() => { const el = document.getElementById('splashMsg'); if (el) el.textContent = ${safe}; })()`
+  ).catch(() => {});
+}
+
+function showSplash(text) {
+  isShowingSplash = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL(buildSplashDataUrl(text || 'Starting...'));
+  }
+}
+
+function loadAppUrl(url) {
+  isShowingSplash = false;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL(url);
+  }
+}
+
 function setPublicStatus(next) {
   publicStatus = { ...publicStatus, ...next };
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('warpdrop:public-status', publicStatus);
+    if (isShowingSplash && publicStatus.message) {
+      updateSplashMessage(publicStatus.message);
+    } else if (!isShowingSplash) {
+      mainWindow.webContents.send('warpdrop:public-status', publicStatus);
+    }
   }
 }
 
@@ -137,127 +164,242 @@ function killTunnelProcess() {
   }
 }
 
-function waitForTunnelReady(baseUrl, maxWaitMs = 15000) {
+function waitForTunnelReady(baseUrl, maxWaitMs = 45000) {
   const deadline = Date.now() + maxWaitMs;
+  let streak = 0;
+  let attempt = 0;
+
   return new Promise((resolve) => {
+    const retry = () => {
+      streak = 0;
+      if (Date.now() < deadline && !isShuttingDown && currentMode === 'personal') {
+        setTimeout(probe, 800);
+      } else {
+        resolve(false);
+      }
+    };
+
     const probe = () => {
       if (isShuttingDown || currentMode !== 'personal') {
         resolve(false);
         return;
       }
-      const req = https.get(`${baseUrl}/api/health`, { timeout: 3000 }, (res) => {
-        res.resume();
-        if (res.statusCode === 200) {
-          resolve(true);
-        } else if (Date.now() < deadline) {
-          setTimeout(probe, 600);
-        } else {
-          resolve(true);
-        }
+      attempt++;
+      setPublicStatus({
+        state: 'connecting',
+        url: '',
+        message: `Verifying public HTTPS tunnel (check ${attempt})...`
       });
-      req.on('error', () => {
-        if (Date.now() < deadline) {
-          setTimeout(probe, 600);
-        } else {
-          resolve(true);
-        }
+
+      const req = https.get(`${baseUrl}/api/health`, { timeout: 4000 }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { body += chunk; });
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            retry();
+            return;
+          }
+          try {
+            const data = JSON.parse(body);
+            if (!data || data.ok !== true) {
+              retry();
+              return;
+            }
+          } catch {
+            retry();
+            return;
+          }
+
+          streak++;
+          if (streak >= 2) {
+            setPublicStatus({
+              state: 'connecting',
+              url: '',
+              message: 'Public link verified — settling DNS...'
+            });
+            setTimeout(() => resolve(true), 1500);
+          } else {
+            setTimeout(probe, 800);
+          }
+        });
       });
+
+      req.on('error', retry);
       req.on('timeout', () => {
         req.destroy();
-        if (Date.now() < deadline) {
-          setTimeout(probe, 600);
-        } else {
-          resolve(true);
-        }
+        retry();
       });
     };
+
     probe();
   });
 }
 
 function startSshFallback(port) {
-  if (!commandExists('ssh')) {
-    setPublicStatus({
-      state: 'error',
-      url: '',
-      message: 'Public tunnel unavailable — LAN mode is still active.'
-    });
-    return;
-  }
-
-  setPublicStatus({
-    state: 'fallback',
-    message: 'Opening backup public link via localhost.run...'
-  });
-
-  let announced = false;
-  tunnelProc = spawn(
-    'ssh',
-    [
-      '-o', 'StrictHostKeyChecking=accept-new',
-      '-o', 'ServerAliveInterval=30',
-      '-R', `80:127.0.0.1:${port}`,
-      'nokey@localhost.run'
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
-  );
-
-  const onData = (chunk) => {
-    if (announced) return;
-    const text = chunk.toString('utf8');
-    const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.lhr\.life/);
-    if (match) {
-      announced = true;
-      const url = match[0];
-      setPublicStatus({ state: 'connecting', url: '', message: 'Verifying public link...' });
-      waitForTunnelReady(url).then((ok) => {
-        if (ok && !isShuttingDown && currentMode === 'personal') {
-          setPublicStatus({ state: 'ready', url, message: 'Public HTTPS link ready' });
-        }
-      });
-    }
-  };
-  tunnelProc.stdout.on('data', onData);
-  tunnelProc.stderr.on('data', onData);
-  tunnelProc.on('exit', () => {
-    if (!isShuttingDown && publicStatus.state !== 'ready') {
+  return new Promise((resolve) => {
+    if (!commandExists('ssh')) {
       setPublicStatus({
         state: 'error',
         url: '',
-        message: 'Tunnel disconnected — LAN mode is still active.'
+        message: 'Public tunnel unavailable — LAN mode ready.'
       });
+      resolve({ ok: false, url: '' });
+      return;
     }
+
+    setPublicStatus({
+      state: 'fallback',
+      url: '',
+      message: 'Opening backup public link via localhost.run...'
+    });
+
+    let settled = false;
+    let announced = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(urlTimer);
+      resolve(result);
+    };
+
+    const urlTimer = setTimeout(() => {
+      if (!announced) {
+        killTunnelProcess();
+        setPublicStatus({
+          state: 'error',
+          url: '',
+          message: 'Offline — LAN mode ready.'
+        });
+        finish({ ok: false, url: '' });
+      }
+    }, 20000);
+
+    tunnelProc = spawn(
+      'ssh',
+      [
+        '-o', 'StrictHostKeyChecking=accept-new',
+        '-o', 'ServerAliveInterval=30',
+        '-R', `80:127.0.0.1:${port}`,
+        'nokey@localhost.run'
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+    );
+
+    const onData = (chunk) => {
+      if (announced || settled) return;
+      const text = chunk.toString('utf8');
+      const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.lhr\.life/);
+      if (match) {
+        announced = true;
+        clearTimeout(urlTimer);
+        const url = match[0];
+        setPublicStatus({ state: 'connecting', url: '', message: 'Verifying backup public link...' });
+        waitForTunnelReady(url).then((ok) => {
+          if (isShuttingDown || currentMode !== 'personal') {
+            finish({ ok: false, url: '' });
+            return;
+          }
+          if (ok) {
+            setPublicStatus({ state: 'ready', url, message: 'Public HTTPS link ready' });
+            finish({ ok: true, url });
+          } else {
+            killTunnelProcess();
+            setPublicStatus({ state: 'error', url: '', message: 'Offline — LAN mode ready.' });
+            finish({ ok: false, url: '' });
+          }
+        });
+      }
+    };
+
+    tunnelProc.stdout.on('data', onData);
+    tunnelProc.stderr.on('data', onData);
+    tunnelProc.on('exit', () => {
+      tunnelProc = null;
+      if (!announced && !settled) {
+        if (!isShuttingDown && currentMode === 'personal') {
+          setPublicStatus({
+            state: 'error',
+            url: '',
+            message: 'Offline — LAN mode ready.'
+          });
+        }
+        finish({ ok: false, url: '' });
+      } else if (!isShuttingDown && currentMode === 'personal' && publicStatus.state === 'ready') {
+        setPublicStatus({
+          state: 'error',
+          url: '',
+          message: 'Tunnel disconnected — LAN mode ready.'
+        });
+      }
+    });
   });
 }
 
 async function startPublicTunnel(port) {
+  let bin;
   try {
-    const bin = await ensureCloudflared();
-    if (isShuttingDown || currentMode !== 'personal') return;
+    bin = await ensureCloudflared();
+  } catch {
+    if (isShuttingDown || currentMode !== 'personal') return { ok: false, url: '' };
+    return startSshFallback(port);
+  }
+  if (isShuttingDown || currentMode !== 'personal') return { ok: false, url: '' };
 
-    setPublicStatus({
-      state: 'connecting',
-      message: 'Opening public HTTPS link...'
-    });
+  setPublicStatus({
+    state: 'connecting',
+    url: '',
+    message: 'Opening public HTTPS tunnel...'
+  });
 
+  const result = await new Promise((resolve) => {
+    let settled = false;
     let announced = false;
-    tunnelProc = spawn(
-      bin,
-      ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
-      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
-    );
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(urlTimer);
+      resolve(res);
+    };
+
+    const urlTimer = setTimeout(() => {
+      if (!announced) {
+        killTunnelProcess();
+        finish({ ok: false, url: '' });
+      }
+    }, 20000);
+
+    try {
+      tunnelProc = spawn(
+        bin,
+        ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
+        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+      );
+    } catch {
+      finish({ ok: false, url: '' });
+      return;
+    }
 
     const onOutput = (chunk) => {
-      if (announced) return;
+      if (announced || settled) return;
       const text = chunk.toString('utf8');
       const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
       if (match) {
         announced = true;
+        clearTimeout(urlTimer);
         const url = match[0];
         setPublicStatus({ state: 'connecting', url: '', message: 'Verifying public HTTPS tunnel...' });
         waitForTunnelReady(url).then((ok) => {
-          if (ok && !isShuttingDown && currentMode === 'personal') {
+          if (isShuttingDown || currentMode !== 'personal') {
+            finish({ ok: false, url: '' });
+            return;
+          }
+          if (ok) {
             setPublicStatus({ state: 'ready', url, message: 'Public HTTPS link ready' });
+            finish({ ok: true, url });
+          } else {
+            killTunnelProcess();
+            finish({ ok: false, url: '' });
           }
         });
       }
@@ -267,19 +409,22 @@ async function startPublicTunnel(port) {
     tunnelProc.stderr.on('data', onOutput);
     tunnelProc.on('exit', () => {
       tunnelProc = null;
-      if (!isShuttingDown) {
+      if (!announced && !settled) {
+        finish({ ok: false, url: '' });
+      } else if (!isShuttingDown && currentMode === 'personal' && publicStatus.state === 'ready') {
         setPublicStatus({
           state: 'error',
           url: '',
-          message: 'Tunnel stopped — LAN mode is still active.'
+          message: 'Tunnel stopped — LAN mode ready.'
         });
       }
     });
-  } catch {
-    if (!isShuttingDown) {
-      startSshFallback(port);
-    }
+  });
+
+  if (result.ok || isShuttingDown || currentMode !== 'personal') {
+    return result;
   }
+  return startSshFallback(port);
 }
 
 async function shutdownAll() {
@@ -323,14 +468,14 @@ function buildSplashDataUrl(statusText = 'Starting WarpDrop...') {
       </svg>
     </div>
     <div class="title">WarpDrop</div>
-    <div class="sub"><span class="spin"></span><span>${statusText}</span></div>
+    <div class="sub"><span class="spin"></span><span id="splashMsg">${statusText}</span></div>
   </div>
 </body>
 </html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
-function createWindow(url) {
+function createWindow(url, initialSplashText) {
   mainWindow = new BrowserWindow({
     width: 1120,
     height: 780,
@@ -346,20 +491,22 @@ function createWindow(url) {
     }
   });
 
-  // Show an instant minimal "Starting..." splash screen while the app loads
-  mainWindow.loadURL(buildSplashDataUrl('Starting...'));
-  setTimeout(() => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.loadURL(url);
-    }
-  }, 80);
+  // Show an instant minimal "Starting..." splash screen while the app starts up
+  showSplash(initialSplashText || 'Starting...');
+  if (url) {
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed() && isShowingSplash) {
+        loadAppUrl(url);
+      }
+    }, 80);
+  }
   mainWindow.webContents.setWindowOpenHandler(({ url: openUrl }) => {
     shell.openExternal(openUrl);
     return { action: 'deny' };
   });
 
   mainWindow.webContents.on('did-finish-load', () => {
-    if (!mainWindow.isDestroyed()) {
+    if (!mainWindow.isDestroyed() && !isShowingSplash) {
       mainWindow.webContents.send('warpdrop:public-status', publicStatus);
       if (latestUpdateInfo && latestUpdateInfo.hasUpdate) {
         mainWindow.webContents.send('warpdrop:update-available', latestUpdateInfo);
@@ -380,11 +527,7 @@ async function activateMode(mode) {
   const target = mode === 'personal' ? 'personal' : 'public';
   currentMode = target;
 
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.loadURL(
-      buildSplashDataUrl(target === 'personal' ? 'Starting personal server...' : 'Connecting to Public server...')
-    );
-  }
+  showSplash(target === 'personal' ? 'Starting personal server...' : 'Connecting to Public server...');
 
   if (target === 'public') {
     killTunnelProcess();
@@ -393,19 +536,17 @@ async function activateMode(mode) {
       localPort = 0;
     }
     setPublicStatus({ state: 'ready', url: PRODUCTION_URL, message: 'Connected to Public server' });
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.loadURL(PRODUCTION_URL);
-    }
+    loadAppUrl(PRODUCTION_URL);
     return { mode: currentMode, url: PRODUCTION_URL };
   }
 
-  // Personal (self-hosted local server + auto public HTTPS tunnel)
+  // Personal (self-hosted local server + verified public HTTPS tunnel)
   killTunnelProcess();
   if (localPort) {
     await stopServer();
     localPort = 0;
   }
-  setPublicStatus({ state: 'starting', url: '', message: 'Starting personal server & public link...' });
+  setPublicStatus({ state: 'starting', url: '', message: 'Starting personal server...' });
 
   let info;
   try {
@@ -415,10 +556,13 @@ async function activateMode(mode) {
   }
   localPort = info.port;
   const localUrl = `http://127.0.0.1:${localPort}`;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.loadURL(localUrl);
+
+  // Wait until tunnel is fully created, DNS resolves, and /api/health returns 200 twice
+  await startPublicTunnel(localPort);
+  if (isShuttingDown || currentMode !== 'personal') {
+    return { mode: currentMode, url: '' };
   }
-  startPublicTunnel(localPort);
+  loadAppUrl(localUrl);
   return { mode: currentMode, url: localUrl };
 }
 
@@ -613,6 +757,10 @@ app.whenReady().then(async () => {
     return;
   }
 
+  // Show splash immediately and keep it visible until local server & tunnel DNS are verified ready
+  createWindow(null, 'Starting personal server...');
+  setTimeout(() => { checkForUpdates(); }, 3000);
+
   let info;
   try {
     info = await startServer(Number(process.env.PORT) || 3000, '0.0.0.0');
@@ -622,11 +770,10 @@ app.whenReady().then(async () => {
   }
   localPort = info.port;
 
-  createWindow(`http://127.0.0.1:${localPort}`);
-  // Auto-open no-login public HTTPS tunnel in background
-  startPublicTunnel(localPort);
-  // Check GitHub Releases for newer app versions
-  setTimeout(() => { checkForUpdates(); }, 3000);
+  await startPublicTunnel(localPort);
+  if (!isShuttingDown && currentMode === 'personal') {
+    loadAppUrl(`http://127.0.0.1:${localPort}`);
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

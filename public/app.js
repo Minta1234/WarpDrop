@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.1.8';
+const APP_VERSION = '1.1.9';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -1510,18 +1510,44 @@ function handleDesktopPublicStatus(status) {
     el.lanLink.href = fullUrl;
     el.lanLink.textContent = fullUrl;
     el.networkNote.classList.remove('hidden');
+    if (el.copyLinkBtn) {
+      el.copyLinkBtn.disabled = false;
+      el.copyLinkBtn.classList.remove('hidden');
+    }
     renderCodeDisplay();
     showToast('Public HTTPS link ready — scan QR to connect');
     return;
   }
-  // Reset any stale production URL while Personal tunnel is starting
+
+  if (status.state === 'error') {
+    state.apiBaseUrl = '';
+    el.routeModeLabel.textContent = 'Personal LAN';
+    el.networkLabel.textContent = status.message || 'Offline — LAN mode ready.';
+    el.lanLink.removeAttribute('href');
+    el.lanLink.textContent = '';
+    el.networkNote.classList.remove('hidden');
+    if (el.copyLinkBtn) {
+      el.copyLinkBtn.disabled = false;
+      el.copyLinkBtn.classList.remove('hidden');
+    }
+    renderCodeDisplay();
+    return;
+  }
+
+  // Starting / downloading / connecting / fallback: hide QR, CircleCode, and Copy Link until verified ready
   state.apiBaseUrl = '';
-  el.routeModeLabel.textContent = 'Personal LAN / Starting Tunnel';
-  el.networkLabel.textContent = status.message || 'Starting personal server...';
+  el.routeModeLabel.textContent = 'Starting Personal Server...';
+  el.networkLabel.textContent = status.message || 'Starting server & verifying link...';
   el.lanLink.removeAttribute('href');
   el.lanLink.textContent = '';
   el.networkNote.classList.remove('hidden');
-  renderCodeDisplay();
+  el.qrWrap.classList.add('hidden');
+  el.circleWrap.classList.add('hidden');
+  el.circleSubRow.classList.add('hidden');
+  if (el.copyLinkBtn) {
+    el.copyLinkBtn.disabled = true;
+    el.copyLinkBtn.classList.add('hidden');
+  }
 }
 
 async function loadServerInfo() {
