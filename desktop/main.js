@@ -719,6 +719,13 @@ async function checkForUpdates() {
         downloadUrl = macAsset.browser_download_url;
         assetName = macAsset.name || '';
       }
+    } else if (process.platform === 'linux') {
+      const linuxAsset = assets.find((a) => /\.AppImage$/i.test(a.name))
+        || assets.find((a) => /\.deb$/i.test(a.name));
+      if (linuxAsset && linuxAsset.browser_download_url) {
+        downloadUrl = linuxAsset.browser_download_url;
+        assetName = linuxAsset.name || '';
+      }
     }
 
     const result = {

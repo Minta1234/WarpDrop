@@ -54,6 +54,50 @@ jobs:
             dist-desktop/*.blockmap
           if-no-files-found: error
 
+  build-linux:
+    name: Linux Desktop (.AppImage / .deb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (SHA-256 repo compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.ref }}"
+          git checkout --force FETCH_HEAD
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Sync version from git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          npm version "$VER" --no-git-tag-version --allow-same-version
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Install Electron build tools
+        run: npm install --no-save electron electron-builder
+
+      - name: Build Linux AppImage & DEB
+        run: npx electron-builder --linux --x64 --publish never
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpdrop-linux
+          path: |
+            dist-desktop/*.AppImage
+            dist-desktop/*.deb
+          if-no-files-found: error
+
   build-macos:
     name: macOS Desktop (.dmg / .zip)
     runs-on: macos-15
@@ -286,10 +330,11 @@ jobs:
       always() &&
       startsWith(github.ref, 'refs/tags/v') &&
       (needs.build-windows.result == 'success' ||
+       needs.build-linux.result == 'success' ||
        needs.build-android.result == 'success' ||
        needs.build-macos.result == 'success' ||
        needs.build-ios.result == 'success')
-    needs: [build-windows, build-macos, build-android, build-ios]
+    needs: [build-windows, build-linux, build-macos, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -304,6 +349,8 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/*.exe
+            release-assets/*.AppImage
+            release-assets/*.deb
             release-assets/*.dmg
             release-assets/*.zip
             release-assets/*.apk
