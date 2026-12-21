@@ -162,10 +162,13 @@ jobs:
                   f.write('<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <color name=\"ic_launcher_background\">#141413</color>\n</resources>\n')
           print('Updated Android icons successfully!')
           "
-          # Ensure Android manifest includes Camera permission for live QR/CircleCode scanning
+          # Ensure Android manifest includes Camera permission + LAN cleartext ws:// support
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
             sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application|' "$MANIFEST"
+          fi
+          if [ -f "$MANIFEST" ] && ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+            sed -i 's|<application|<application android:usesCleartextTraffic="true"|' "$MANIFEST"
           fi
           npx cap sync android
 

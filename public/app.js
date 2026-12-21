@@ -46,7 +46,8 @@ const state = {
   facingMode: 'environment',
   torchOn: false,
   barcodeDetector: null,
-  apiBaseUrl: '' // populated for LAN URL when on localhost
+  serverOrigin: loadSavedServerOrigin(), // remote server origin for native phone app / cross-host QR join
+  apiBaseUrl: '' // populated for LAN/public URL when on localhost/desktop
 };
 
 // ---------------------------------------------------------------------------
@@ -343,16 +344,60 @@ function initBarcodeDetector() {
   return state.barcodeDetector;
 }
 
+function isNativeApp() {
+  const cap = window.Capacitor;
+  return !!(cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform());
+}
+
+function loadSavedServerOrigin() {
+  try {
+    const saved = localStorage.getItem('wd_server_origin') || '';
+    return /^https?:\/\//i.test(saved) ? saved.replace(/\/+$/, '') : '';
+  } catch {
+    return '';
+  }
+}
+
+function parseTargetFromInput(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+
+  // Try parsing as a full URL first so we preserve the server origin
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const joinMatch = u.pathname.match(/\/join\/([A-Za-z0-9]+)/i);
+      const rawCode = joinMatch ? joinMatch[1] : u.searchParams.get('room');
+      const code = rawCode ? rawCode.toUpperCase().replace(/[^A-Z2-9]/g, '') : '';
+      if (code.length >= 4 && code.length <= 12) {
+        return { room: code, origin: u.origin.replace(/\/+$/, '') };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const room = parseRoomFromInput(s);
+  return room ? { room, origin: '' } : null;
+}
+
+function getEffectiveWsUrl(room) {
+  const targetOrigin = state.serverOrigin || location.origin;
+  const u = new URL(targetOrigin);
+  const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProto}//${u.host}/ws?room=${encodeURIComponent(room)}`;
+}
+
 function handleDecodedText(text, sourceLabel) {
-  const room = parseRoomFromInput(text);
-  if (!room) {
+  const parsed = parseTargetFromInput(text);
+  if (!parsed || !parsed.room) {
     el.scannerStatus.textContent = `Scanned "${String(text).slice(0, 28)}" (not a WarpDrop room)`;
     return false;
   }
   if (navigator.vibrate) navigator.vibrate([50, 30, 50]);
   closeScanner();
-  switchRoom(room, true);
-  showToast(`Joined room ${room} (${sourceLabel})`);
+  switchRoom(parsed.room, true, parsed.origin);
+  showToast(`Joined room ${parsed.room} (${sourceLabel})`);
   return true;
 }
 
@@ -566,14 +611,28 @@ async function scanUploadedImage(file) {
 // ---------------------------------------------------------------------------
 function connectWS() {
   clearTimeout(state.reconnectTimer);
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  // Room query param supports Cloudflare Durable Objects routing directly by room
-  const wsUrl = `${proto}//${location.host}/ws?room=${encodeURIComponent(state.room)}`;
+  if (state.ws) {
+    const old = state.ws;
+    state.ws = null;
+    old._wdClosing = true;
+    try { old.close(); } catch {}
+  }
+
+  // On native Android/iOS app, wait until user scans a QR code or enters a server URL
+  if (isNativeApp() && !state.serverOrigin) {
+    state.wsConnected = false;
+    updateConnectionBadge();
+    el.connText.textContent = 'Scan QR';
+    return;
+  }
+
+  const wsUrl = getEffectiveWsUrl(state.room);
   const ws = new WebSocket(wsUrl);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
 
   ws.addEventListener('open', () => {
+    if (ws !== state.ws) return;
     state.wsConnected = true;
     updateConnectionBadge();
     sendWs({
@@ -585,12 +644,14 @@ function connectWS() {
   });
 
   ws.addEventListener('close', () => {
+    if (ws._wdClosing || ws !== state.ws) return;
     state.wsConnected = false;
     updateConnectionBadge();
     state.reconnectTimer = setTimeout(connectWS, 1800);
   });
 
   ws.addEventListener('message', (event) => {
+    if (ws !== state.ws) return;
     if (event.data instanceof ArrayBuffer) {
       handleRelayBinary(event.data);
       return;
@@ -1277,23 +1338,37 @@ async function copyText(text, successMsg) {
   }
 }
 
-function switchRoom(newRoom, pushUrl = true) {
+function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
   const clean = parseRoomFromInput(newRoom);
   if (!clean) {
     showToast('Room code must be 4–12 characters');
     return;
   }
-  const changed = clean !== state.room;
+  const cleanOrigin = newOrigin && /^https?:\/\//i.test(newOrigin)
+    ? newOrigin.replace(/\/+$/, '')
+    : '';
+  const originChanged = Boolean(cleanOrigin && cleanOrigin !== state.serverOrigin);
+  if (originChanged) {
+    state.serverOrigin = cleanOrigin;
+    try { localStorage.setItem('wd_server_origin', cleanOrigin); } catch {}
+    el.networkLabel.textContent = 'Connected Server';
+    el.lanLink.href = `${cleanOrigin}/join/${clean}`;
+    el.lanLink.textContent = cleanOrigin;
+    el.networkNote.classList.remove('hidden');
+  }
+
+  const changed = clean !== state.room || originChanged;
   state.room = clean;
   sessionStorage.setItem('wd_room', clean);
-  if (pushUrl) history.replaceState(null, '', `/join/${clean}`);
+  if (pushUrl && !isNativeApp()) {
+    try { history.replaceState(null, '', `/join/${clean}`); } catch {}
+  }
   renderCodeDisplay();
   loadServerInfo();
 
-  if (changed && state.ws) {
-    try { state.ws.close(); } catch {}
+  if (changed || !state.wsConnected) {
     connectWS();
-  } else if (state.wsConnected) {
+  } else {
     sendWs({
       type: 'join',
       room: state.room,
@@ -1456,14 +1531,14 @@ function initEvents() {
 
   el.joinForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    const room = parseRoomFromInput(el.joinInput.value);
-    if (!room) {
-      showToast('Invalid room code');
+    const parsed = parseTargetFromInput(el.joinInput.value);
+    if (!parsed || !parsed.room) {
+      showToast('Invalid room code or URL');
       return;
     }
     el.joinInput.value = '';
-    switchRoom(room, true);
-    showToast(`Joined room ${room}`);
+    switchRoom(parsed.room, true, parsed.origin);
+    showToast(`Joined room ${parsed.room}`);
   });
 
   // Scanner

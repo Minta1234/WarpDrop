@@ -1,6 +1,6 @@
 {
   "name": "warpdrop",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "Fast P2P file, photo, and text transfer between phone and computer via WebRTC, QR Code, and CircleCode.",
   "author": "WarpDrop Contributors",
   "main": "desktop/main.js",
