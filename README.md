@@ -5,86 +5,103 @@
 Fast, zero-friction photo, file, and text transfer between phone and computer.  
 Powered by **WebRTC P2P** with automatic **WebSocket Binary Relay**, **QR Code**, and **CircleCode**.
 
+**`#PrivacyFirst`** — No accounts. No database. No cloud file storage. Ephemeral rooms only.
+
 **[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
-**[Live Web App: warpdrop.minta1234.com](https://warpdrop.minta1234.com)**
+**[Live Web App: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[Download Latest Release (v1.2.0)](https://github.com/Minta1234/WarpDrop/releases/latest)**
 
 </div>
 
 ---
 
-## Features
-- **Fastest Transfer**: Direct **WebRTC DataChannel (P2P)** streaming in `64 KB` chunks with flow control, plus automatic **WebSocket Binary Relay** fallback behind strict NAT/CGNAT.
-- **QR Code + CircleCode**: Switch between standard **QR Code** (scannable with any phone camera) and **CircleCode** (`LonCle` / `Circle` via `@axphia/circlecode`).
-- **Dual Camera Scanner**: Built-in scanner reads **both** QR Code (`BarcodeDetector` + `jsQR`) and CircleCode (`scanImageData`) from live camera or captured/uploaded photos.
-- **Send Anything**: Mobile camera snapshots, multi-file drag & drop, `Ctrl+V` clipboard images, and text/links with one-click copy.
-- **Auto-Download**: Toggle automatic saving on your PC so phone photos land in Downloads immediately.
-- **Multi-Platform**: Local LAN, zero-login public HTTPS tunnel, **Cloudflare Workers**, PWA, Desktop App (Windows/macOS), and Mobile App (Android `.apk` / iOS `.ipa`).
+## Features (v1.2.0)
+
+- **`#PrivacyFirst` Architecture**: Zero login, zero tracking, zero server-side file storage. Files stream directly peer-to-peer over **WebRTC DataChannel** (`64 KB` chunks with flow control), falling back automatically to **WebSocket Binary Relay** behind strict NAT/CGNAT.
+- **Low-RAM Edition (Tauri v2 + Go + OPFS)**: Lightweight **~4 MB Rust/Tauri v2** desktop shell paired with a **~7 MB Go** Personal server and **OPFS (Origin Private File System)** disk streaming for files `>= 16 MB`, keeping RAM usage minimal even on large transfers.
+- **`Public | Personal` Mode Switch**: Switch seamlessly between the 24/7 public Cloudflare Worker (`warpdrop.minta1234.com`) and your own self-hosted Personal server with an automatic `cloudflared` HTTPS Quick Tunnel.
+- **2-Stage Production Readiness Gate**: Personal-mode tunnels verify **Cloudflare `1.1.1.1` DoH DNS → System DNS `/api/health` (`200 OK`) → WebSocket `/ws` (`101 Switching Protocols`)** before showing the link and QR Code, preventing local `NXDOMAIN` cache poisoning.
+- **Room Security (Host Kick & Ban)**: The room creator (`hostId`) can **Kick** unwanted devices. Kicked devices are moved to a fresh room and blocked from auto-rejoining the old room (enforced across Go, Node.js, and Cloudflare Durable Objects).
+- **Per-Item Delete (`×`) & Clear**: Delete individual files or messages from the Transfers list at any time, immediately freeing Blob URL RAM and OPFS temp files.
+- **QR Code + Fast CircleCode (Rust WASM)**: Switch between standard **QR Code** (`BarcodeDetector` + `jsQR`) and **CircleCode** (`LonCle` / `Circle` via `@axphia/circlecode`), decoded in a Web Worker using a `68 KB` Rust WASM scanner.
+- **In-App Auto-Updater**: One-click download & install inside the app for **Windows** (Setup/Portable) and **Android** (native Capacitor `ApkUpdater` plugin with progress percentage and automatic system installer launch).
+- **Send Anything**: Mobile camera snapshots, multi-file drag & drop, `Ctrl+V` clipboard images, text/links with one-click copy, and **Auto-download** toggle.
+
+## Downloads (GitHub Releases)
+
+Grab ready-to-use binaries from the [Releases page](https://github.com/Minta1234/WarpDrop/releases/latest) — built automatically by [`.github/workflows/build.yml`](.github/workflows/build.yml):
+
+| Platform | File | Notes |
+|---|---|---|
+| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-portable.zip` | **Recommended** — Tauri v2 + Go (~11 MB), ultra-low RAM |
+| **Windows (Electron)** | `WarpDrop-<version>-win-x64-setup.exe` / `portable.exe` | Classic Electron installer & portable builds |
+| **Linux (Low-RAM)** | `WarpDrop-<version>-linux-x64-lowram.tar.gz` | Tauri v2 + Go, ultra-low RAM |
+| **Linux (Electron)** | `WarpDrop-<version>-linux-x64.AppImage` / `.deb` | Classic Electron packages |
+| **macOS** | `WarpDrop-<version>-mac-arm64.dmg` / `x64.dmg` / `.zip` | Apple Silicon & Intel |
+| **Android** | `WarpDrop-android.apk` | Sideload-ready with in-app APK auto-updater |
+| **iOS** | `WarpDrop-ios-unsigned.ipa` | Install via AltStore / Sideloadly or sign in Xcode |
 
 ## Quick Start
 
 ### 1. Instant Public HTTPS (No Login Required)
-Want a public `https://` link that works over the internet and enables live mobile camera scanning **without creating any account**?
+Open a public `https://` link over the internet with live mobile camera scanning **without creating any account**:
 
 ```bash
 npm install
 npm run public
 ```
-This starts WarpDrop locally and opens a free **no-login HTTPS tunnel** via:
-1. `cloudflared` Quick Tunnel (`https://*.trycloudflare.com`) if installed (recommended), or
-2. `ssh` via `localhost.run` (`https://*.lhr.life`) built into Windows 10/11, macOS, and Linux.
-
-> **Tip**: For permanent 24/7 hosting without keeping your PC on, deploy to Cloudflare Workers (below — requires a free account).
+Uses `cloudflared` Quick Tunnel (`https://*.trycloudflare.com`) if installed (recommended), or built-in `ssh` via `localhost.run` (`https://*.lhr.life`).
 
 ### 2. Local Network (LAN / Same Wi-Fi)
 ```bash
 npm install
 npm start
 ```
-Open `http://localhost:3000` on your PC. A LAN URL (`http://192.168.x.x:3000/join/XXXXXX`) and QR/CircleCode will appear automatically.
+Open `http://localhost:3000` on your PC. A LAN URL (`http://192.168.x.x:3000/join/XXXXXX`) and QR/CircleCode appear automatically.
 
-### 3. Permanent Public Hosting — Cloudflare Workers (Free Account)
+### 3. Go Personal Server (Low-RAM Backend)
+```bash
+npm run server:go   # run directly with Go
+npm run build:go    # build dist-go/warpdrop-server.exe
+```
+Defaults to port `3000` (set `PORT=0` to let the OS pick a free port automatically, which the Tauri desktop app does).
+
+### 4. Low-RAM Desktop App (Tauri v2 + Rust)
+```bash
+npm run tauri:check
+cargo build --release --manifest-path src-tauri/Cargo.toml
+```
+Place `warpdrop.exe`, `warpdrop-server.exe`, and `public/` in the same folder to run portably.
+
+### 5. Electron Desktop App (Windows, Linux & macOS)
+```bash
+npm install --no-save electron electron-builder
+npm run desktop        # connects to https://warpdrop.minta1234.com
+npm run desktop:self   # self-hosted mode + auto public HTTPS tunnel
+```
+Build locally:
+```bash
+npm run build:win
+npm run build:linux
+npm run build:mac
+```
+
+### 6. Permanent 24/7 Hosting — Cloudflare Workers (Free Account)
 ```bash
 npx wrangler login
 npm run cf:dev     # test locally
 npm run cf:deploy  # deploy to https://warpdrop.<your-subdomain>.workers.dev
 ```
 
-### 4. Desktop App (Windows & macOS)
-Run locally (connects to production `https://warpdrop.minta1234.com`):
+### 7. Automated Builds & Releases via GitHub Actions
+Push a version tag to build all 7 platform targets and publish a GitHub Release automatically:
 ```bash
-npm install --no-save electron electron-builder
-npm run desktop
+git tag v1.2.0
+git push origin v1.2.0
 ```
-Run the **Self-Hosted Edition** (runs the built-in server + auto public HTTPS tunnel on your own PC):
-```bash
-npm run desktop:self
-```
-Or point the Desktop App to your own Cloudflare / custom server URL:
-```bash
-WARPDROP_URL=https://warpdrop.<your-subdomain>.workers.dev npm run desktop
-```
-Build installers locally:
-```bash
-npm run build:win   # Windows .exe (NSIS installer & portable)
-npm run build:mac   # macOS .dmg & .zip (arm64 + x64)
-```
-
-### 5. Automated Builds via GitHub Actions
-The workflow [`.github/workflows/build.yml`](.github/workflows/build.yml) automatically builds:
-- **Windows**: `WarpDrop-<version>-win-x64.exe` (NSIS installer & portable)
-- **macOS**: `WarpDrop-<version>-mac-arm64.dmg` / `x64.dmg` / `.zip`
-- **Android**: `WarpDrop-android.apk` (ready to sideload)
-- **iOS**: `WarpDrop-ios-unsigned.ipa` (install via AltStore / Sideloadly or sign in Xcode)
-
-Push a version tag to build and create a GitHub Release automatically:
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-Or run it manually from **Actions** → **Build Desktop & Mobile Apps** → **Run workflow**.
+Or run manually from **Actions** → **Build Desktop & Mobile Apps** → **Run workflow**.
 
 > **Note on unsigned mobile apps**  
-> - **Android**: Allow "Install from unknown sources" to install `WarpDrop-android.apk`.  
+> - **Android**: Allow **"Install unknown apps"** once to install `WarpDrop-android.apk` and use the in-app auto-updater.  
 > - **iOS**: Install the unsigned `.ipa` with AltStore or Sideloadly, or open in Xcode (`npx cap add ios && npx cap open ios`) to sign with your Apple Developer account.
 
 ## License
