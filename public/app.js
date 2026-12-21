@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.1.13';
+const APP_VERSION = '1.1.14';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -1623,10 +1623,19 @@ function handleDesktopPublicStatus(status) {
   if (status.state === 'error') {
     state.apiBaseUrl = '';
     el.routeModeLabel.textContent = 'Personal LAN';
-    el.networkLabel.textContent = status.message || 'Offline — LAN mode ready.';
+    const msg = escapeHtml(status.message || 'Offline — LAN mode ready.');
+    el.networkLabel.innerHTML = `${msg} • <button type="button" id="retryTunnelBtn" class="link-btn">Retry Public Link</button>`;
     el.lanLink.removeAttribute('href');
     el.lanLink.textContent = '';
     el.networkNote.classList.remove('hidden');
+    const retryBtn = document.getElementById('retryTunnelBtn');
+    if (retryBtn && window.warpdropDesktop && window.warpdropDesktop.retryTunnel) {
+      retryBtn.onclick = () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = 'Retrying...';
+        window.warpdropDesktop.retryTunnel().catch(() => {});
+      };
+    }
     if (el.copyLinkBtn) {
       el.copyLinkBtn.disabled = false;
       el.copyLinkBtn.classList.remove('hidden');
@@ -1656,6 +1665,8 @@ async function loadServerInfo() {
     try {
       const current = await window.warpdropDesktop.getPublicStatus();
       handleDesktopPublicStatus(current);
+      // Never let local /api/info overwrite an active or starting Personal tunnel with a LAN IP
+      if (current && current.state !== 'error') return;
     } catch {
       // ignore
     }
@@ -2039,6 +2050,19 @@ function initEvents() {
     checkMobileAppUpdate();
   }
 
+  if (window.warpdropDesktop && window.warpdropDesktop.onUpdateProgress) {
+    window.warpdropDesktop.onUpdateProgress((p) => {
+      if (!el.updateBtn || !p) return;
+      if (p.state === 'downloading') {
+        el.updateBtn.textContent = `Downloading ${p.percent}%`;
+      } else if (p.state === 'installing') {
+        el.updateBtn.textContent = 'Installing...';
+        showToast('Update downloaded — launching now...');
+      }
+    });
+  }
+}
+
 function compareSemver(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
   const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
@@ -2049,14 +2073,31 @@ function compareSemver(a, b) {
   return 0;
 }
 
+async function fetchLatestReleaseInfo() {
+  const endpoints = [
+    `${PRODUCTION_ORIGIN}/api/latest-release`,
+    'https://api.github.com/repos/Minta1234/WarpDrop/releases/latest'
+  ];
+  for (const url of endpoints) {
+    try {
+      const res = await fetch(url, {
+        headers: { Accept: 'application/vnd.github+json' }
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (data && data.tag_name) return data;
+    } catch {
+      // try next endpoint
+    }
+  }
+  return null;
+}
+
 async function checkMobileAppUpdate() {
   if (!isNativeApp() || !el.updateBtn) return;
   try {
-    const res = await fetch('https://api.github.com/repos/Minta1234/WarpDrop/releases/latest', {
-      headers: { Accept: 'application/vnd.github+json' }
-    });
-    if (!res.ok) return;
-    const release = await res.json();
+    const release = await fetchLatestReleaseInfo();
+    if (!release) return;
     const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
     if (!latestVersion || compareSemver(latestVersion, APP_VERSION) <= 0) return;
 
@@ -2077,24 +2118,21 @@ async function checkMobileAppUpdate() {
     el.updateBtn.classList.remove('hidden');
     el.updateBtn.classList.add('update-ready');
     el.updateBtn.onclick = () => {
-      window.open(downloadUrl, '_system');
+      try {
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } catch {
+        location.href = downloadUrl;
+      }
     };
     showToast(`New version available: v${latestVersion}`, 4000);
   } catch {
     // offline or rate-limited
-  }
-}
-
-  if (window.warpdropDesktop && window.warpdropDesktop.onUpdateProgress) {
-    window.warpdropDesktop.onUpdateProgress((p) => {
-      if (!el.updateBtn || !p) return;
-      if (p.state === 'downloading') {
-        el.updateBtn.textContent = `Downloading ${p.percent}%`;
-      } else if (p.state === 'installing') {
-        el.updateBtn.textContent = 'Installing...';
-        showToast('Update downloaded — launching now...');
-      }
-    });
   }
 }
 

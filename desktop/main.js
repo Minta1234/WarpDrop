@@ -816,6 +816,13 @@ ipcMain.handle('warpdrop:download-install-update', async (_event, targetUrl) => 
 });
 
 ipcMain.handle('warpdrop:check-updates', checkForUpdates);
+ipcMain.handle('warpdrop:retry-tunnel', async () => {
+  if (currentMode !== 'personal' || !localPort || isShuttingDown) {
+    return { ok: false, url: '' };
+  }
+  killTunnelProcess();
+  return startPublicTunnel(localPort);
+});
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {

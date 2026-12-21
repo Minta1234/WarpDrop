@@ -180,6 +180,54 @@ export default {
       });
     }
 
+    if (url.pathname === '/api/latest-release') {
+      const corsHeaders = {
+        'Access-Control-Allow-Origin': '*',
+        'Content-Type': 'application/json; charset=utf-8'
+      };
+      try {
+        const ghRes = await fetch('https://api.github.com/repos/Minta1234/WarpDrop/releases/latest', {
+          headers: {
+            'User-Agent': 'WarpDrop-Worker',
+            Accept: 'application/vnd.github+json'
+          },
+          cf: { cacheTtl: 300, cacheEverything: true }
+        });
+        if (!ghRes.ok) {
+          return new Response(JSON.stringify({ ok: false, status: ghRes.status }), {
+            status: 502,
+            headers: corsHeaders
+          });
+        }
+        const release = await ghRes.json();
+        const assets = Array.isArray(release.assets)
+          ? release.assets.map((a) => ({
+              name: a.name,
+              browser_download_url: a.browser_download_url
+            }))
+          : [];
+        return new Response(
+          JSON.stringify({
+            tag_name: release.tag_name,
+            html_url: release.html_url,
+            assets
+          }),
+          {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              'Cache-Control': 'public, max-age=180'
+            }
+          }
+        );
+      } catch {
+        return new Response(JSON.stringify({ ok: false }), {
+          status: 502,
+          headers: corsHeaders
+        });
+      }
+    }
+
     if (url.pathname === '/ws') {
       const room = normalizeRoom(url.searchParams.get('room'));
       const id = env.ROOMS.idFromName(room);

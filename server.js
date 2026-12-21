@@ -37,6 +37,19 @@ let activeWss = null;
 let activeHeartbeat = null;
 let activeRooms = new Map();
 
+function getIpPriority(item) {
+  const ip = item.address;
+  const name = String(item.name || '').toLowerCase();
+  const isVirtualName = /tailscale|zerotier|virtualbox|vbox|vmware|hyper-v|vethernet|wsl|docker|loopback|tap|tun/.test(name);
+  const isVirtualIp = ip.startsWith('192.168.56.') || ip.startsWith('100.');
+  const isPrivate172 = /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip);
+  const isStandardLan = (ip.startsWith('192.168.') && !ip.startsWith('192.168.56.')) || ip.startsWith('10.') || isPrivate172;
+
+  if (isStandardLan && !isVirtualName) return 0;
+  if (isVirtualIp || isVirtualName) return 1;
+  return 2;
+}
+
 function getLocalIPv4Addresses() {
   const interfaces = os.networkInterfaces();
   const addresses = [];
@@ -47,6 +60,7 @@ function getLocalIPv4Addresses() {
       }
     }
   }
+  addresses.sort((a, b) => getIpPriority(a) - getIpPriority(b));
   return addresses;
 }
 

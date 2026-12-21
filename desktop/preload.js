@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('warpdropDesktop', {
   getMode: () => ipcRenderer.invoke('warpdrop:get-mode'),
   switchMode: (mode) => ipcRenderer.invoke('warpdrop:switch-mode', mode),
   getPublicStatus: () => ipcRenderer.invoke('warpdrop:get-public-status'),
+  retryTunnel: () => ipcRenderer.invoke('warpdrop:retry-tunnel'),
   checkForUpdates: () => ipcRenderer.invoke('warpdrop:check-updates'),
   downloadAndInstallUpdate: (url) => ipcRenderer.invoke('warpdrop:download-install-update', url),
   openExternal: (url) => ipcRenderer.invoke('warpdrop:open-external', url),
