@@ -132,6 +132,15 @@ jobs:
         run: |
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android || true
+          # Sync Android versionName & versionCode from git tag
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
+            sed -i "s/versionName \".*\"/versionName \"${VER}\"/" android/app/build.gradle || true
+            IFS='.' read -r MAJ MIN PAT <<< "$VER"
+            VCODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+            sed -i "s/versionCode [0-9]*/versionCode ${VCODE}/" android/app/build.gradle || true
+          fi
           # Install Pillow explicitly so Android launcher icons are always updated
           python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
           python3 -c "

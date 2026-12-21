@@ -8,6 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
+const APP_VERSION = '1.1.7';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -1896,7 +1897,55 @@ function initEvents() {
     if (window.warpdropDesktop.checkForUpdates) {
       window.warpdropDesktop.checkForUpdates().then(renderUpdateButton).catch(() => {});
     }
+  } else if (isNativeApp()) {
+    checkMobileAppUpdate();
   }
+
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function checkMobileAppUpdate() {
+  if (!isNativeApp() || !el.updateBtn) return;
+  try {
+    const res = await fetch('https://api.github.com/repos/Minta1234/WarpDrop/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' }
+    });
+    if (!res.ok) return;
+    const release = await res.json();
+    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
+    if (!latestVersion || compareSemver(latestVersion, APP_VERSION) <= 0) return;
+
+    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const cap = window.Capacitor;
+    const platform = cap && typeof cap.getPlatform === 'function' ? cap.getPlatform() : '';
+    let downloadUrl = release.html_url || 'https://github.com/Minta1234/WarpDrop/releases/latest';
+    if (platform === 'android') {
+      const apk = assets.find((a) => /\.apk$/i.test(a.name));
+      if (apk && apk.browser_download_url) downloadUrl = apk.browser_download_url;
+    } else if (platform === 'ios') {
+      const ipa = assets.find((a) => /\.ipa$/i.test(a.name));
+      if (ipa && ipa.browser_download_url) downloadUrl = ipa.browser_download_url;
+    }
+
+    el.updateBtn.textContent = `Update v${latestVersion}`;
+    el.updateBtn.title = `Download WarpDrop v${latestVersion}`;
+    el.updateBtn.classList.remove('hidden');
+    el.updateBtn.classList.add('update-ready');
+    el.updateBtn.onclick = () => {
+      window.open(downloadUrl, '_system');
+    };
+    showToast(`New version available: v${latestVersion}`, 4000);
+  } catch {
+    // offline or rate-limited
+  }
+}
 
   if (window.warpdropDesktop && window.warpdropDesktop.onUpdateProgress) {
     window.warpdropDesktop.onUpdateProgress((p) => {
