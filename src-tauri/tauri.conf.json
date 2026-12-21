@@ -8,17 +8,7 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "title": "WarpDrop",
-        "width": 1120,
-        "height": 780,
-        "minWidth": 420,
-        "minHeight": 560,
-        "resizable": true,
-        "backgroundColor": "#f6f6f4"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }

@@ -1,8 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default WarpDrop capabilities",
+  "description": "Default WarpDrop capabilities for local and remote URLs",
   "windows": ["main"],
+  "remote": {
+    "urls": [
+      "https://warpdrop.minta1234.com/*",
+      "http://127.0.0.1:*/*",
+      "http://localhost:*/*"
+    ]
+  },
   "permissions": [
     "core:default"
   ]
