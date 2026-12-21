@@ -19,6 +19,8 @@ ios/
 .env
 .env.*
 *.local
+*.keystore
+*.jks
 
 # OS & editor files
 .DS_Store
