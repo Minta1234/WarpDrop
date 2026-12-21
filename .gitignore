@@ -4,7 +4,9 @@ node_modules/
 # Build outputs
 dist-desktop/
 dist-mobile/
+dist-go/
 dist/
+src-tauri/target/
 build/*
 !build/icon.png
 

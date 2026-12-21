@@ -1245,6 +1245,87 @@ function sendText(text) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Low-RAM OPFS Disk-Streaming Receiver (avoids holding large files in RAM)
+// ---------------------------------------------------------------------------
+const OPFS_THRESHOLD_BYTES = 16 * 1024 * 1024; // stream files >= 16 MB directly to disk
+
+async function getOpfsTempDir() {
+  if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+    return null;
+  }
+  const root = await navigator.storage.getDirectory();
+  return root.getDirectoryHandle('warpdrop-tmp', { create: true });
+}
+
+async function initOpfsWriter(transferId) {
+  try {
+    const dir = await getOpfsTempDir();
+    if (!dir) return null;
+    const safeName = String(transferId || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const handle = await dir.getFileHandle(safeName, { create: true });
+    if (typeof handle.createWritable !== 'function') return null;
+    const writable = await handle.createWritable();
+    return { dir, name: safeName, handle, writable };
+  } catch {
+    return null;
+  }
+}
+
+async function removeOpfsEntry(name) {
+  if (!name) return;
+  try {
+    const dir = await getOpfsTempDir();
+    if (dir) await dir.removeEntry(name);
+  } catch {
+    // already removed or unavailable
+  }
+}
+
+async function cleanupOpfsTemp() {
+  try {
+    const dir = await getOpfsTempDir();
+    if (!dir || typeof dir.entries !== 'function') return;
+    const names = [];
+    for await (const [name] of dir.entries()) {
+      names.push(name);
+    }
+    for (const name of names) {
+      await dir.removeEntry(name).catch(() => {});
+    }
+  } catch {
+    // OPFS unavailable
+  }
+}
+
+// Expose Electron-compatible bridge when running inside Tauri v2 (ultra-low-RAM shell)
+function installTauriDesktopShim() {
+  const tauri = window.__TAURI__;
+  if (!tauri || !tauri.core || typeof tauri.core.invoke !== 'function' || window.warpdropDesktop) {
+    return;
+  }
+  const invoke = tauri.core.invoke;
+  const listen = tauri.event && typeof tauri.event.listen === 'function' ? tauri.event.listen : null;
+  window.warpdropDesktop = {
+    isDesktop: true,
+    engine: 'tauri',
+    getAppVersion: () => invoke('get_version'),
+    getMode: () => invoke('get_mode'),
+    switchMode: (mode) => invoke('switch_mode', { mode }),
+    getPublicStatus: () => invoke('get_public_status'),
+    retryTunnel: () => invoke('retry_tunnel'),
+    openExternal: (url) => invoke('open_external', { url }),
+    onPublicStatus: (callback) => {
+      if (!listen) return () => {};
+      let unlisten = null;
+      listen('warpdrop:public-status', (ev) => callback(ev.payload)).then((fn) => { unlisten = fn; }).catch(() => {});
+      return () => { if (unlisten) unlisten(); };
+    },
+    onUpdateAvailable: () => () => {},
+    onUpdateProgress: () => () => {}
+  };
+}
+
 function handleControlMessage(fromId, msg) {
   const peer = state.peers.get(fromId);
   if (!msg || !msg.type) return;
@@ -1264,13 +1345,32 @@ function handleControlMessage(fromId, msg) {
   }
 
   if (msg.type === 'file-start' && peer) {
-    peer.incomingChunks.set(msg.id, {
+    const useOpfs = (msg.size || 0) >= OPFS_THRESHOLD_BYTES &&
+      Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function');
+    const incoming = {
       meta: msg,
       parts: [],
       received: 0,
       startTime: performance.now(),
-      lastUiUpdate: 0
-    });
+      lastUiUpdate: 0,
+      useOpfs,
+      opfs: null,
+      opfsReady: null,
+      writeChain: Promise.resolve(),
+      opfsFailed: false
+    };
+    if (useOpfs) {
+      incoming.opfsReady = initOpfsWriter(msg.id).then((writer) => {
+        if (!writer) {
+          incoming.useOpfs = false;
+          incoming.opfsFailed = true;
+          return null;
+        }
+        incoming.opfs = writer;
+        return writer;
+      });
+    }
+    peer.incomingChunks.set(msg.id, incoming);
     addFeedItem({
       id: msg.id,
       direction: 'received',
@@ -1282,6 +1382,7 @@ function handleControlMessage(fromId, msg) {
       speedBps: 0,
       status: 'receiving',
       url: null,
+      opfsName: null,
       peerName: peer.name,
       transport: isP2POpen(peer) ? 'P2P' : 'Relay'
     });
@@ -1299,8 +1400,28 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
   const incoming = peer.incomingChunks.get(transferId);
   if (!incoming) return;
 
-  incoming.parts.push(new Uint8Array(chunkUint8));
-  incoming.received += chunkUint8.byteLength;
+  const chunkCopy = new Uint8Array(chunkUint8);
+  if (incoming.useOpfs && !incoming.opfsFailed) {
+    incoming.writeChain = incoming.writeChain.then(async () => {
+      const writer = incoming.opfs || (incoming.opfsReady ? await incoming.opfsReady : null);
+      if (!writer || !writer.writable) {
+        incoming.useOpfs = false;
+        incoming.opfsFailed = true;
+        incoming.parts.push(chunkCopy);
+        return;
+      }
+      try {
+        await writer.writable.write(chunkCopy);
+      } catch {
+        incoming.useOpfs = false;
+        incoming.opfsFailed = true;
+        incoming.parts.push(chunkCopy);
+      }
+    });
+  } else {
+    incoming.parts.push(chunkCopy);
+  }
+  incoming.received += chunkCopy.byteLength;
 
   const item = state.transfers.get(transferId);
   const now = performance.now();
@@ -1315,18 +1436,45 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
   }
 }
 
-function finalizeIncomingFile(peer, transferId) {
+async function finalizeIncomingFile(peer, transferId) {
   const incoming = peer.incomingChunks.get(transferId);
   if (!incoming) return;
   peer.incomingChunks.delete(transferId);
 
-  const blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+  let blob;
+  let opfsName = null;
+  if (incoming.opfsReady) {
+    await incoming.opfsReady;
+  }
+  await incoming.writeChain;
+
+  if (incoming.opfs && incoming.useOpfs && !incoming.opfsFailed) {
+    try {
+      await incoming.opfs.writable.close();
+      blob = await incoming.opfs.handle.getFile();
+      opfsName = incoming.opfs.name;
+      incoming.parts = [];
+    } catch {
+      blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+      incoming.parts = [];
+      removeOpfsEntry(incoming.opfs.name);
+    }
+  } else {
+    blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
+    incoming.parts = [];
+  }
+
   const url = URL.createObjectURL(blob);
   const item = state.transfers.get(transferId);
-  if (!item) return;
+  if (!item) {
+    URL.revokeObjectURL(url);
+    if (opfsName) removeOpfsEntry(opfsName);
+    return;
+  }
 
   const elapsedSec = Math.max(0.001, (performance.now() - incoming.startTime) / 1000);
   item.url = url;
+  item.opfsName = opfsName;
   item.progress = 100;
   item.speedBps = incoming.received / elapsedSec;
   item.status = 'done';
@@ -1941,7 +2089,9 @@ function initEvents() {
   el.clearFeedBtn.addEventListener('click', () => {
     for (const t of state.transfers.values()) {
       if (t.url) URL.revokeObjectURL(t.url);
+      if (t.opfsName) removeOpfsEntry(t.opfsName);
     }
+    cleanupOpfsTemp();
     state.transfers.clear();
     state.feedOrder = [];
     el.feedList.innerHTML = '<div class="empty-inline empty-tall">No transfers yet</div>';
@@ -2139,6 +2289,8 @@ async function checkMobileAppUpdate() {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
+installTauriDesktopShim();
+cleanupOpfsTemp();
 state.room = getInitialRoom();
 sessionStorage.setItem('wd_room', state.room);
 initEvents();
