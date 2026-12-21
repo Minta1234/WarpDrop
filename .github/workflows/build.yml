@@ -162,15 +162,20 @@ jobs:
 
       - name: Install Capacitor & add iOS
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/ios
+          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
           npx cap add ios || true
           npx cap sync ios
 
       - name: Build unsigned iOS app & package .ipa
         run: |
           mkdir -p dist-mobile/Payload
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            TARGET_ARGS="-workspace ios/App/App.xcworkspace"
+          else
+            TARGET_ARGS="-project ios/App/App.xcodeproj"
+          fi
           xcodebuild \
-            -project ios/App/App.xcodeproj \
+            $TARGET_ARGS \
             -scheme App \
             -configuration Release \
             -sdk iphoneos \
