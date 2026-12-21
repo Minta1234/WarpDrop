@@ -164,7 +164,7 @@ function killTunnelProcess() {
   }
 }
 
-function waitForTunnelReady(baseUrl, maxWaitMs = 45000) {
+function waitForTunnelReady(baseUrl, maxWaitMs = 60000) {
   const deadline = Date.now() + maxWaitMs;
   let streak = 0;
   let attempt = 0;
@@ -179,6 +179,23 @@ function waitForTunnelReady(baseUrl, maxWaitMs = 45000) {
       }
     };
 
+    const runSettleCountdown = (secondsLeft) => {
+      if (isShuttingDown || currentMode !== 'personal') {
+        resolve(false);
+        return;
+      }
+      if (secondsLeft <= 0) {
+        resolve(true);
+        return;
+      }
+      setPublicStatus({
+        state: 'connecting',
+        url: '',
+        message: `Server ready — finalizing DNS (${secondsLeft}s)...`
+      });
+      setTimeout(() => runSettleCountdown(secondsLeft - 1), 1000);
+    };
+
     const probe = () => {
       if (isShuttingDown || currentMode !== 'personal') {
         resolve(false);
@@ -188,7 +205,7 @@ function waitForTunnelReady(baseUrl, maxWaitMs = 45000) {
       setPublicStatus({
         state: 'connecting',
         url: '',
-        message: `Verifying public HTTPS tunnel (check ${attempt})...`
+        message: `Verifying public HTTPS tunnel (check ${attempt}, ${streak}/3)...`
       });
 
       const req = https.get(`${baseUrl}/api/health`, { timeout: 4000 }, (res) => {
@@ -212,13 +229,8 @@ function waitForTunnelReady(baseUrl, maxWaitMs = 45000) {
           }
 
           streak++;
-          if (streak >= 2) {
-            setPublicStatus({
-              state: 'connecting',
-              url: '',
-              message: 'Public link verified — settling DNS...'
-            });
-            setTimeout(() => resolve(true), 1500);
+          if (streak >= 3) {
+            runSettleCountdown(3);
           } else {
             setTimeout(probe, 800);
           }
