@@ -11,6 +11,7 @@
     "cf:dev": "npx wrangler dev",
     "cf:deploy": "npx wrangler deploy",
     "desktop": "electron desktop/main.js",
+    "desktop:self": "electron desktop/main.js --self-host",
     "build:win": "electron-builder --win --x64",
     "build:mac": "electron-builder --mac",
     "cap:sync": "npx cap sync"

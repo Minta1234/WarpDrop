@@ -50,12 +50,16 @@ npm run cf:deploy  # deploy ขึ้น https://warpdrop.<your-subdomain>.worke
 ```
 
 ### 4. แอป Desktop (Windows & macOS)
-รันโดยตรง:
+รันแบบเชื่อมต่อ Production (`https://warpdrop.minta1234.com`):
 ```bash
 npm install --no-save electron electron-builder
 npm run desktop
 ```
-เชื่อมต่อกับ URL ของ Cloudflare หรือ Public URL โดยตรง:
+รันแบบ **Self-Hosted (โฮสต์เองในเครื่อง + เปิด Public HTTPS Tunnel อัตโนมัติ)**:
+```bash
+npm run desktop:self
+```
+หรือเชื่อมต่อกับ URL ของ Cloudflare / เซิร์ฟเวอร์ตัวเอง:
 ```bash
 WARPDROP_URL=https://warpdrop.<your-subdomain>.workers.dev npm run desktop
 ```

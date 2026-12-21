@@ -8,7 +8,7 @@ const https = require('https');
 const { startServer, stopServer } = require(path.join(__dirname, '..', 'server.js'));
 
 const PRODUCTION_URL = 'https://warpdrop.minta1234.com';
-const USE_LOCAL_SERVER = process.env.WARPDROP_LOCAL === '1';
+const USE_LOCAL_SERVER = process.env.WARPDROP_LOCAL === '1' || process.argv.includes('--self-host');
 const EXTERNAL_URL = process.env.WARPDROP_URL || (USE_LOCAL_SERVER ? '' : PRODUCTION_URL);
 
 let mainWindow = null;

@@ -50,12 +50,16 @@ npm run cf:deploy  # deploy to https://warpdrop.<your-subdomain>.workers.dev
 ```
 
 ### 4. Desktop App (Windows & macOS)
-Run locally:
+Run locally (connects to production `https://warpdrop.minta1234.com`):
 ```bash
 npm install --no-save electron electron-builder
 npm run desktop
 ```
-Connect the Desktop App directly to your Cloudflare / public URL:
+Run the **Self-Hosted Edition** (runs the built-in server + auto public HTTPS tunnel on your own PC):
+```bash
+npm run desktop:self
+```
+Or point the Desktop App to your own Cloudflare / custom server URL:
 ```bash
 WARPDROP_URL=https://warpdrop.<your-subdomain>.workers.dev npm run desktop
 ```

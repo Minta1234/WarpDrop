@@ -50,12 +50,16 @@ npm run cf:deploy  # https://warpdrop.<your-subdomain>.workers.dev へデプロ�
 ```
 
 ### 4. デスクトップアプリ (Windows & macOS)
-起動:
+本番サーバー（`https://warpdrop.minta1234.com`）に接続して起動:
 ```bash
 npm install --no-save electron electron-builder
 npm run desktop
 ```
-Cloudflare サーバー / 公開 URL へ直接接続:
+**セルフホスト版**（自分の PC 内でサーバー起動 + 公開 HTTPS トンネル自動作成）:
+```bash
+npm run desktop:self
+```
+自身の Cloudflare サーバー / カスタム URL に接続:
 ```bash
 WARPDROP_URL=https://warpdrop.<your-subdomain>.workers.dev npm run desktop
 ```
