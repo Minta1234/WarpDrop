@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.1.7';
+const APP_VERSION = '1.1.8';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -291,10 +291,13 @@ function renderQRCode() {
 function renderCircleCode() {
   if (!state.room) return;
   try {
-    const payload = state.payloadMode === 'url'
+    // Always include full URL when hosting on a custom/Personal tunnel so phones know which server to join
+    const mustUseFullUrl = Boolean(state.apiBaseUrl && state.apiBaseUrl !== PRODUCTION_ORIGIN);
+    const useFullUrl = mustUseFullUrl || state.payloadMode === 'url';
+    const payload = useFullUrl
       ? getRoomUrl(state.room)
       : `WD:${state.room}`;
-    const rings = state.payloadMode === 'url' ? 8 : 6;
+    const rings = useFullUrl ? 8 : 6;
     const model = buildModel(payload, { rings, density: 0.35 });
     const svg = renderToSVG(model, {
       style: state.circleStyle,
@@ -1530,6 +1533,11 @@ async function loadServerInfo() {
       // ignore
     }
     if (state.apiBaseUrl) return;
+  }
+
+  // On native mobile apps (Capacitor), do not fetch localhost /api/info — it does not exist on the phone
+  if (isNativeApp()) {
+    return;
   }
 
   try {

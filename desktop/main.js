@@ -137,6 +137,44 @@ function killTunnelProcess() {
   }
 }
 
+function waitForTunnelReady(baseUrl, maxWaitMs = 15000) {
+  const deadline = Date.now() + maxWaitMs;
+  return new Promise((resolve) => {
+    const probe = () => {
+      if (isShuttingDown || currentMode !== 'personal') {
+        resolve(false);
+        return;
+      }
+      const req = https.get(`${baseUrl}/api/health`, { timeout: 3000 }, (res) => {
+        res.resume();
+        if (res.statusCode === 200) {
+          resolve(true);
+        } else if (Date.now() < deadline) {
+          setTimeout(probe, 600);
+        } else {
+          resolve(true);
+        }
+      });
+      req.on('error', () => {
+        if (Date.now() < deadline) {
+          setTimeout(probe, 600);
+        } else {
+          resolve(true);
+        }
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        if (Date.now() < deadline) {
+          setTimeout(probe, 600);
+        } else {
+          resolve(true);
+        }
+      });
+    };
+    probe();
+  });
+}
+
 function startSshFallback(port) {
   if (!commandExists('ssh')) {
     setPublicStatus({
@@ -152,6 +190,7 @@ function startSshFallback(port) {
     message: 'Opening backup public link via localhost.run...'
   });
 
+  let announced = false;
   tunnelProc = spawn(
     'ssh',
     [
@@ -164,13 +203,17 @@ function startSshFallback(port) {
   );
 
   const onData = (chunk) => {
+    if (announced) return;
     const text = chunk.toString('utf8');
     const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.lhr\.life/);
     if (match) {
-      setPublicStatus({
-        state: 'ready',
-        url: match[0],
-        message: 'Public HTTPS link ready'
+      announced = true;
+      const url = match[0];
+      setPublicStatus({ state: 'connecting', url: '', message: 'Verifying public link...' });
+      waitForTunnelReady(url).then((ok) => {
+        if (ok && !isShuttingDown && currentMode === 'personal') {
+          setPublicStatus({ state: 'ready', url, message: 'Public HTTPS link ready' });
+        }
       });
     }
   };
@@ -190,13 +233,14 @@ function startSshFallback(port) {
 async function startPublicTunnel(port) {
   try {
     const bin = await ensureCloudflared();
-    if (isShuttingDown) return;
+    if (isShuttingDown || currentMode !== 'personal') return;
 
     setPublicStatus({
       state: 'connecting',
       message: 'Opening public HTTPS link...'
     });
 
+    let announced = false;
     tunnelProc = spawn(
       bin,
       ['tunnel', '--url', `http://127.0.0.1:${port}`, '--no-autoupdate'],
@@ -204,13 +248,17 @@ async function startPublicTunnel(port) {
     );
 
     const onOutput = (chunk) => {
+      if (announced) return;
       const text = chunk.toString('utf8');
       const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
       if (match) {
-        setPublicStatus({
-          state: 'ready',
-          url: match[0],
-          message: 'Public HTTPS link ready'
+        announced = true;
+        const url = match[0];
+        setPublicStatus({ state: 'connecting', url: '', message: 'Verifying public HTTPS tunnel...' });
+        waitForTunnelReady(url).then((ok) => {
+          if (ok && !isShuttingDown && currentMode === 'personal') {
+            setPublicStatus({ state: 'ready', url, message: 'Public HTTPS link ready' });
+          }
         });
       }
     };
