@@ -118,6 +118,11 @@ jobs:
         run: |
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android || true
+          # Ensure Android manifest includes Camera permission for live QR/CircleCode scanning
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ] && ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i 's|<application|<uses-permission android:name="android.permission.CAMERA" />\n    <application|' "$MANIFEST"
+          fi
           npx cap sync android
 
       - name: Build Android APK (Debug / Sideload-ready)
@@ -164,6 +169,14 @@ jobs:
         run: |
           npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
           npx cap add ios || true
+          # Required by iOS for live camera QR/CircleCode scanning and photo picker
+          PLIST="ios/App/App/Info.plist"
+          if [ -f "$PLIST" ]; then
+            /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'WarpDrop needs camera access to scan QR codes and CircleCodes and take photos to send.'" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'WarpDrop needs camera access to scan QR codes and CircleCodes and take photos to send.'" "$PLIST"
+            /usr/libexec/PlistBuddy -c "Add :NSPhotoLibraryUsageDescription string 'WarpDrop needs photo library access to pick images to send.'" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Set :NSPhotoLibraryUsageDescription 'WarpDrop needs photo library access to pick images to send.'" "$PLIST"
+          fi
           npx cap sync ios
 
       - name: Build unsigned iOS app & package .ipa
