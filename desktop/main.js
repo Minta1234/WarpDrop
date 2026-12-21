@@ -239,10 +239,51 @@ async function shutdownAll() {
   await stopServer();
 }
 
+function buildSplashDataUrl(statusText = 'Starting WarpDrop...') {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #f6f6f4; color: #141413;
+    font-family: Inter, system-ui, -apple-system, sans-serif;
+    display: grid; place-items: center;
+  }
+  .wrap { display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  .mark {
+    width: 48px; height: 48px; border-radius: 12px; background: #141413; color: #f6f6f4;
+    display: grid; place-items: center;
+  }
+  .title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+  .sub { font-size: 13px; color: #5c5c55; display: flex; align-items: center; gap: 8px; }
+  .spin {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid #d4d4cd; border-top-color: #141413;
+    animation: r 0.8s linear infinite;
+  }
+  @keyframes r { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="mark">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>
+      </svg>
+    </div>
+    <div class="title">WarpDrop</div>
+    <div class="sub"><span class="spin"></span><span>${statusText}</span></div>
+  </div>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
 function createWindow(url) {
   mainWindow = new BrowserWindow({
     width: 1120,
-    height: 760,
+    height: 780,
     minWidth: 420,
     minHeight: 560,
     title: 'WarpDrop',
@@ -255,7 +296,13 @@ function createWindow(url) {
     }
   });
 
-  mainWindow.loadURL(url);
+  // Show an instant minimal "Starting..." splash screen while the app loads
+  mainWindow.loadURL(buildSplashDataUrl('Starting...'));
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.loadURL(url);
+    }
+  }, 80);
   mainWindow.webContents.setWindowOpenHandler(({ url: openUrl }) => {
     shell.openExternal(openUrl);
     return { action: 'deny' };
