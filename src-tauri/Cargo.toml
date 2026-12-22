@@ -1,6 +1,6 @@
 [package]
 name = "warpdrop"
-version = "1.2.6"
+version = "1.2.7"
 description = "WarpDrop ultra-low-RAM desktop app (Tauri v2 + Go Personal server)"
 authors = ["WarpDrop Contributors"]
 edition = "2021"
