@@ -16,7 +16,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.2.8';
+const APP_VERSION = '1.3.0';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const P2P_CHUNK_SIZE = 16 * 1024; // VPN MTU-safe WebRTC SCTP frame size
 const RELAY_CHUNK_SIZE = 128 * 1024; // fast TCP WebSocket frame size
@@ -25,6 +25,7 @@ const DC_HIGH_WATER = 2 * 1024 * 1024;
 const DC_LOW_WATER = 512 * 1024;
 const WS_HIGH_WATER = 4 * 1024 * 1024;
 const SLOW_P2P_BPS = 90 * 1024; // auto-fallback to TCP Relay when VPN throttles UDP
+const PROBE_TIMEOUT_MS = 450; // 96 KB SCTP probe must ack within 450 ms (~215 KB/s) or auto-switch to TCP Relay
 const RELAY_WAIT_MS = 3500;
 
 const ICE_SERVERS = [
@@ -126,7 +127,6 @@ const state = {
   circleStyle: localStorage.getItem('wd_circle_style') || 'loncle',
   payloadMode: localStorage.getItem('wd_payload_mode') || 'short',
   autoDownload: localStorage.getItem('wd_auto_download') === 'true',
-  forceRelay: localStorage.getItem('wd_force_relay') === 'true',
   theme: localStorage.getItem('wd_theme') || 'light',
   peers: new Map(),
   transfers: new Map(),
@@ -187,7 +187,6 @@ const el = {
   peerCount: document.getElementById('peerCount'),
   peersList: document.getElementById('peersList'),
   autoDownloadToggle: document.getElementById('autoDownloadToggle'),
-  vpnModeBtn: document.getElementById('vpnModeBtn'),
   routeModeLabel: document.getElementById('routeModeLabel'),
   dropzone: document.getElementById('dropzone'),
   fileInput: document.getElementById('fileInput'),
@@ -1037,7 +1036,7 @@ function handleWsMessage(msg) {
       handleSignal(msg.from, msg.data);
       break;
     case 'relay-msg':
-      handleControlMessage(msg.from, msg.data);
+      enqueuePeerRx(msg.from, () => handleControlMessage(msg.from, msg.data));
       break;
     case 'error':
       showToast(msg.message || 'Connection error');
@@ -1059,12 +1058,20 @@ function addPeer(info, isInitiator) {
     transport: 'connecting',
     pendingIce: [],
     incomingChunks: new Map(),
+    earlyChunks: new Map(),
+    rxChain: Promise.resolve(),
     relayTimer: null,
     pqSession: null,
     pqKeyPair: null,
     pqReady: false,
     pqReadyPromise: null,
     resolvePqReady: null,
+    isInitiator: Boolean(isInitiator),
+    supportsAutoProbe: false,
+    probeId: null,
+    probeTimer: null,
+    probePromise: null,
+    resolveProbe: null,
     remoteForceRelay: false,
     p2pSlowFallback: false
   };
@@ -1082,13 +1089,13 @@ function addPeer(info, isInitiator) {
   // Start Post-Quantum Hybrid KEM handshake (ML-KEM-768 + X25519 -> HKDF-SHA-256 -> AES-256-GCM)
   try {
     if (isInitiator) {
-      sendWs({ type: 'signal', target: entry.id, data: { pqHello: true } });
+      sendWs({ type: 'signal', target: entry.id, data: { pqHello: true, autoProbe: true } });
     } else {
       entry.pqKeyPair = pqGenerateKeyPair();
       sendWs({
         type: 'signal',
         target: entry.id,
-        data: { pqOffer: bytesToB64(entry.pqKeyPair.publicKey) }
+        data: { pqOffer: bytesToB64(entry.pqKeyPair.publicKey), autoProbe: true }
       });
     }
   } catch {
@@ -1144,6 +1151,58 @@ function addPeer(info, isInitiator) {
   state.peers.set(info.id, entry);
 }
 
+function startP2pSpeedProbe(entry) {
+  if (
+    !entry ||
+    !entry.isInitiator ||
+    !entry.supportsAutoProbe ||
+    entry.probePromise ||
+    entry.p2pSlowFallback ||
+    entry.remoteForceRelay ||
+    !isP2POpen(entry) ||
+    !state.ws ||
+    state.ws.readyState !== WebSocket.OPEN
+  ) {
+    return;
+  }
+  const probeId = `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  entry.probeId = probeId;
+  entry.probePromise = new Promise((resolve) => {
+    entry.resolveProbe = () => {
+      if (entry.probeTimer) {
+        clearTimeout(entry.probeTimer);
+        entry.probeTimer = null;
+      }
+      entry.probeId = null;
+      resolve();
+    };
+    entry.probeTimer = setTimeout(() => {
+      entry.probeTimer = null;
+      if (entry.probeId !== probeId) {
+        resolve();
+        return;
+      }
+      entry.probeId = null;
+      // UDP/SCTP could not deliver 96 KB + ack within 450 ms (< ~215 KB/s):
+      // switch BOTH directions automatically to fast encrypted WebSocket TCP Relay
+      entry.p2pSlowFallback = true;
+      sendControl(entry, { type: 'transport-pref', forceRelay: true }, { forceWs: true });
+      renderPeers();
+      updateConnectionBadge();
+      resolve();
+    }, PROBE_TIMEOUT_MS);
+  });
+
+  try {
+    const pad = 'A'.repeat(16000);
+    for (let i = 0; i < 6; i++) {
+      entry.dc.send(JSON.stringify({ type: 'p2p-probe', id: probeId, last: i === 5, pad }));
+    }
+  } catch {
+    if (entry.resolveProbe) entry.resolveProbe();
+  }
+}
+
 function attachDataChannel(entry, dc) {
   dc.binaryType = 'arraybuffer';
   dc.bufferedAmountLowThreshold = DC_LOW_WATER;
@@ -1152,9 +1211,7 @@ function attachDataChannel(entry, dc) {
   dc.onopen = () => {
     clearTimeout(entry.relayTimer);
     entry.transport = 'p2p';
-    if (state.forceRelay) {
-      sendControl(entry, { type: 'transport-pref', forceRelay: true });
-    }
+    startP2pSpeedProbe(entry);
     renderPeers();
     updateConnectionBadge();
   };
@@ -1172,7 +1229,8 @@ function attachDataChannel(entry, dc) {
       handlePeerBinaryChunk(entry.id, ev.data);
     } else if (typeof ev.data === 'string') {
       try {
-        handleControlMessage(entry.id, JSON.parse(ev.data));
+        const parsed = JSON.parse(ev.data);
+        enqueuePeerRx(entry.id, () => handleControlMessage(entry.id, parsed));
       } catch {
         // ignore
       }
@@ -1185,6 +1243,10 @@ async function handleSignal(fromId, data) {
   if (!entry || !data) return;
 
   // Post-Quantum Hybrid KEM signaling messages
+  if (data.autoProbe) {
+    entry.supportsAutoProbe = true;
+  }
+
   if (data.pqHello) {
     try {
       if (!entry.pqSession) {
@@ -1194,7 +1256,7 @@ async function handleSignal(fromId, data) {
         sendWs({
           type: 'signal',
           target: fromId,
-          data: { pqOffer: bytesToB64(entry.pqKeyPair.publicKey) }
+          data: { pqOffer: bytesToB64(entry.pqKeyPair.publicKey), autoProbe: true }
         });
       }
     } catch {
@@ -1216,12 +1278,10 @@ async function handleSignal(fromId, data) {
         sendWs({
           type: 'signal',
           target: fromId,
-          data: { pqAnswer: bytesToB64(cipherText) }
+          data: { pqAnswer: bytesToB64(cipherText), autoProbe: true }
         });
         if (entry.resolvePqReady) entry.resolvePqReady();
-        if (state.forceRelay) {
-          sendControl(entry, { type: 'transport-pref', forceRelay: true });
-        }
+        startP2pSpeedProbe(entry);
         renderPeers();
       }
     } catch {
@@ -1243,9 +1303,7 @@ async function handleSignal(fromId, data) {
         entry.pqKeyPair = null;
         entry.pqSession = createPqSession(rawKey, fingerprint);
         if (entry.resolvePqReady) entry.resolvePqReady();
-        if (state.forceRelay) {
-          sendControl(entry, { type: 'transport-pref', forceRelay: true });
-        }
+        startP2pSpeedProbe(entry);
         renderPeers();
       }
     } catch {
@@ -1285,6 +1343,18 @@ async function handleSignal(fromId, data) {
 
 function cleanupPeer(entry) {
   clearTimeout(entry.relayTimer);
+  if (entry.probeTimer) {
+    clearTimeout(entry.probeTimer);
+    entry.probeTimer = null;
+  }
+  entry.probeId = null;
+  if (entry.resolveProbe) entry.resolveProbe();
+  if (entry.earlyChunks) {
+    for (const bucket of entry.earlyChunks.values()) {
+      clearTimeout(bucket.timer);
+    }
+    entry.earlyChunks.clear();
+  }
   if (entry.pqSession) {
     try { entry.pqSession.destroy(); } catch {}
     entry.pqSession = null;
@@ -1302,7 +1372,6 @@ function isP2POpen(entry) {
 function canUseP2P(entry) {
   return Boolean(
     entry &&
-    !state.forceRelay &&
     !entry.remoteForceRelay &&
     !entry.p2pSlowFallback &&
     isP2POpen(entry)
@@ -1310,49 +1379,43 @@ function canUseP2P(entry) {
 }
 
 function getEffectiveTransport(entry) {
-  if (state.forceRelay || entry.remoteForceRelay || entry.p2pSlowFallback) {
+  if (entry.remoteForceRelay || entry.p2pSlowFallback) {
     return 'relay';
   }
   return entry.transport;
-}
-
-function broadcastTransportPref() {
-  for (const p of state.peers.values()) {
-    sendControl(p, { type: 'transport-pref', forceRelay: state.forceRelay });
-  }
-}
-
-function updateVpnModeButton() {
-  if (!el.vpnModeBtn) return;
-  el.vpnModeBtn.classList.toggle('active', state.forceRelay);
-  el.vpnModeBtn.textContent = state.forceRelay ? 'VPN Mode: ON' : 'VPN Mode';
 }
 
 function waitForPeerPq(entry) {
   return entry && entry.pqReadyPromise ? entry.pqReadyPromise : Promise.resolve();
 }
 
-function sendRawControl(entry, msg) {
-  if (isP2POpen(entry)) {
+function enqueuePeerRx(fromId, fn) {
+  const peer = state.peers.get(fromId);
+  if (!peer) return;
+  peer.rxChain = peer.rxChain.then(fn).catch(() => {});
+}
+
+function sendRawControl(entry, msg, options = {}) {
+  if (!options.forceWs && canUseP2P(entry)) {
     entry.dc.send(JSON.stringify(msg));
   } else {
     sendWs({ type: 'relay-msg', target: entry.id, data: msg });
   }
 }
 
-async function sendControl(entry, msg) {
+async function sendControl(entry, msg, options = {}) {
   if (entry.pqSession) {
     try {
       const plaintext = new TextEncoder().encode(JSON.stringify(msg));
       const ivAndCt = await entry.pqSession.encryptBytes(plaintext, 'WarpDrop-Ctrl-v1');
-      sendRawControl(entry, { type: 'pq-enc', payload: bytesToB64(ivAndCt) });
+      sendRawControl(entry, { type: 'pq-enc', payload: bytesToB64(ivAndCt) }, options);
       return;
     } catch {
       // session destroyed or unavailable
       return;
     }
   }
-  sendRawControl(entry, msg);
+  sendRawControl(entry, msg, options);
 }
 
 function encodeBinaryPacket(transferId, chunkBuffer) {
@@ -1395,12 +1458,16 @@ function handleRelayBinary(arrayBuffer) {
   } catch {
     return;
   }
-  receiveFileChunk(header.from, header.id, view.subarray(2 + headerLen));
+  // Copy bytes synchronously before queuing so underlying buffer stays valid
+  const chunkCopy = new Uint8Array(view.subarray(2 + headerLen));
+  enqueuePeerRx(header.from, () => receiveFileChunk(header.from, header.id, chunkCopy));
 }
 
 function handlePeerBinaryChunk(fromId, arrayBuffer) {
   const decoded = decodeBinaryPacket(arrayBuffer);
-  if (decoded) receiveFileChunk(fromId, decoded.id, decoded.chunk);
+  if (!decoded) return;
+  const chunkCopy = new Uint8Array(decoded.chunk);
+  enqueuePeerRx(fromId, () => receiveFileChunk(fromId, decoded.id, chunkCopy));
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,7 +1533,9 @@ async function sendFileToAllPeers(file) {
   const peers = Array.from(state.peers.values());
   if (!peers.length) return;
 
-  await Promise.all(peers.map((p) => waitForPeerPq(p)));
+  await Promise.all(
+    peers.map((p) => Promise.all([waitForPeerPq(p), p.probePromise || Promise.resolve()]))
+  );
 
   // Lock transport per peer for the whole file so chunks never mix UDP/TCP order
   const peerRoutes = peers.map((p) => ({ peer: p, useP2p: canUseP2P(p) }));
@@ -1496,14 +1565,18 @@ async function sendFileToAllPeers(file) {
   addFeedItem(item);
 
   for (const r of peerRoutes) {
-    await sendControl(r.peer, {
-      type: 'file-start',
-      id: transferId,
-      name: file.name,
-      size: file.size,
-      mime: item.mime,
-      pq: Boolean(r.peer.pqSession)
-    });
+    await sendControl(
+      r.peer,
+      {
+        type: 'file-start',
+        id: transferId,
+        name: file.name,
+        size: file.size,
+        mime: item.mime,
+        pq: Boolean(r.peer.pqSession)
+      },
+      { forceWs: !r.useP2p }
+    );
   }
 
   let offset = 0;
@@ -1552,13 +1625,20 @@ async function sendFileToAllPeers(file) {
   }
 
   for (const r of peerRoutes) {
-    await sendControl(r.peer, {
-      type: 'file-end',
-      id: transferId,
-      pq: Boolean(r.peer.pqSession),
-      totalChunks: chunkSeq,
-      totalBytes: file.size
-    });
+    if (!r.useP2p) {
+      await waitForWsDrain();
+    }
+    await sendControl(
+      r.peer,
+      {
+        type: 'file-end',
+        id: transferId,
+        pq: Boolean(r.peer.pqSession),
+        totalChunks: chunkSeq,
+        totalBytes: file.size
+      },
+      { forceWs: !r.useP2p }
+    );
   }
 
   const totalSec = Math.max(0.001, (performance.now() - startTime) / 1000);
@@ -1577,11 +1657,14 @@ async function sendFileToAllPeers(file) {
     peerRoutes.some((r) => r.useP2p && !r.peer.p2pSlowFallback)
   ) {
     for (const r of peerRoutes) {
-      if (r.useP2p) r.peer.p2pSlowFallback = true;
+      if (r.useP2p) {
+        r.peer.p2pSlowFallback = true;
+        sendControl(r.peer, { type: 'transport-pref', forceRelay: true }, { forceWs: true });
+      }
     }
     renderPeers();
     updateConnectionBadge();
-    showToast('Slow UDP detected (VPN) — switched next transfers to fast TCP Relay', 4500);
+    showToast('Switched to fast encrypted TCP Relay automatically', 3500);
   }
 }
 
@@ -1593,7 +1676,9 @@ async function sendText(text) {
     showToast('No other devices connected in this room');
     return;
   }
-  await Promise.all(peers.map((p) => waitForPeerPq(p)));
+  await Promise.all(
+    peers.map((p) => Promise.all([waitForPeerPq(p), p.probePromise || Promise.resolve()]))
+  );
   const id = `txt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const baseTransport = peers.every(isP2POpen) ? 'P2P' : 'Relay';
   const allPq = peers.every((p) => Boolean(p.pqSession));
@@ -1686,6 +1771,22 @@ async function handleControlMessage(fromId, msg) {
     return;
   }
 
+  if (msg.type === 'p2p-probe' && peer) {
+    if (msg.last && isP2POpen(peer)) {
+      try {
+        peer.dc.send(JSON.stringify({ type: 'p2p-probe-ack', id: msg.id }));
+      } catch {}
+    }
+    return;
+  }
+
+  if (msg.type === 'p2p-probe-ack' && peer) {
+    if (peer.probeId && peer.probeId === msg.id && peer.resolveProbe) {
+      peer.resolveProbe();
+    }
+    return;
+  }
+
   if (msg.type === 'transport-pref' && peer) {
     peer.remoteForceRelay = Boolean(msg.forceRelay);
     renderPeers();
@@ -1718,7 +1819,9 @@ async function handleControlMessage(fromId, msg) {
       chunkSeq: 0,
       integrityFailed: false,
       startTime: performance.now(),
+      lastChunkTime: performance.now(),
       lastUiUpdate: 0,
+      waiters: [],
       useOpfs,
       opfs: null,
       opfsReady: null,
@@ -1738,7 +1841,7 @@ async function handleControlMessage(fromId, msg) {
       });
     }
     peer.incomingChunks.set(msg.id, incoming);
-    const baseTransport = isP2POpen(peer) ? 'P2P' : 'Relay';
+    const baseTransport = isP2POpen(peer) && !peer.remoteForceRelay && !peer.p2pSlowFallback ? 'P2P' : 'Relay';
     addFeedItem({
       id: msg.id,
       direction: 'received',
@@ -1754,22 +1857,69 @@ async function handleControlMessage(fromId, msg) {
       peerName: peer.name,
       transport: msg.pq || msg._pqVerified ? `PQ • ${baseTransport}` : baseTransport
     });
+    // Replay any cross-transport chunks that arrived before file-start finished decrypting
+    const early = peer.earlyChunks && peer.earlyChunks.get(msg.id);
+    if (early) {
+      clearTimeout(early.timer);
+      peer.earlyChunks.delete(msg.id);
+      for (const bufferedChunk of early.chunks) {
+        receiveFileChunk(peer.id, msg.id, bufferedChunk);
+      }
+    }
     return;
   }
 
   if (msg.type === 'file-end' && peer) {
+    // Do NOT await inside peer.rxChain so any late cross-transport chunks can drain without deadlock
     finalizeIncomingFile(peer, msg.id, msg);
   }
+}
+
+function notifyIncomingWaiters(incoming) {
+  if (!incoming || !incoming.waiters || !incoming.waiters.length) return;
+  const list = incoming.waiters.splice(0, incoming.waiters.length);
+  for (const fn of list) fn();
+}
+
+function waitForIncomingProgress(incoming, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    incoming.waiters.push(done);
+  });
 }
 
 function receiveFileChunk(fromId, transferId, chunkUint8) {
   const peer = state.peers.get(fromId);
   if (!peer) return;
+  const rawCopy = chunkUint8 instanceof Uint8Array ? chunkUint8 : new Uint8Array(chunkUint8);
   const incoming = peer.incomingChunks.get(transferId);
-  if (!incoming || incoming.integrityFailed) return;
+  if (!incoming) {
+    // Buffer early cross-transport chunks (e.g. from older clients) until file-start finishes
+    if (!peer.earlyChunks) peer.earlyChunks = new Map();
+    let bucket = peer.earlyChunks.get(transferId);
+    if (!bucket) {
+      const timer = setTimeout(() => {
+        if (peer.earlyChunks) peer.earlyChunks.delete(transferId);
+      }, 10000);
+      bucket = { chunks: [], timer };
+      peer.earlyChunks.set(transferId, bucket);
+    }
+    if (bucket.chunks.length < 128) {
+      bucket.chunks.push(new Uint8Array(rawCopy));
+    }
+    return;
+  }
+  if (incoming.integrityFailed) return;
 
-  const rawCopy = new Uint8Array(chunkUint8);
   const seq = incoming.chunkSeq++;
+  incoming.lastChunkTime = performance.now();
   const isPq = Boolean(incoming.meta && incoming.meta.pq);
 
   incoming.processChain = incoming.processChain.then(async () => {
@@ -1823,11 +1973,31 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
       incoming.lastUiUpdate = now;
     }
   });
+  notifyIncomingWaiters(incoming);
 }
 
 async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
   const incoming = peer.incomingChunks.get(transferId);
   if (!incoming) return;
+
+  const expectedChunks = typeof endMeta.totalChunks === 'number' ? endMeta.totalChunks : null;
+  const expectedBytes = typeof endMeta.totalBytes === 'number' ? endMeta.totalBytes : null;
+
+  // If file-end arrived across another channel ahead of remaining binary chunks,
+  // wait as long as chunks keep arriving (idle timeout 3.5s) before finalizing.
+  while (
+    expectedChunks !== null &&
+    incoming.chunkSeq < expectedChunks &&
+    !incoming.integrityFailed &&
+    state.peers.has(peer.id)
+  ) {
+    const idleMs = performance.now() - incoming.lastChunkTime;
+    const remainingMs = 3500 - idleMs;
+    if (remainingMs <= 0) break;
+    await waitForIncomingProgress(incoming, Math.min(500, remainingMs));
+  }
+
+  if (peer.incomingChunks.get(transferId) !== incoming) return;
   peer.incomingChunks.delete(transferId);
 
   if (incoming.opfsReady) {
@@ -1837,8 +2007,6 @@ async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
   await incoming.writeChain;
 
   const isPq = Boolean(incoming.meta && incoming.meta.pq);
-  const expectedChunks = typeof endMeta.totalChunks === 'number' ? endMeta.totalChunks : null;
-  const expectedBytes = typeof endMeta.totalBytes === 'number' ? endMeta.totalBytes : null;
   const truncated = isPq && (
     (expectedChunks !== null && incoming.chunkSeq !== expectedChunks) ||
     (expectedBytes !== null && incoming.received !== expectedBytes)
@@ -1853,7 +2021,9 @@ async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
     const item = state.transfers.get(transferId);
     if (item) {
       item.status = 'error';
-      item.errorMsg = truncated ? 'Integrity check failed (truncated)' : 'Integrity check failed (tampered)';
+      item.errorMsg = incoming.integrityFailed
+        ? 'Integrity check failed (tampered)'
+        : 'Integrity check failed (truncated)';
       updateFeedItem(item);
     }
     showToast('File rejected — Post-Quantum integrity check failed', 4500);
@@ -2642,30 +2812,9 @@ function initEvents() {
   el.deviceIconSlot.innerHTML = state.deviceType === 'mobile' ? SVG_MOBILE : SVG_DESKTOP;
   el.deviceNameLabel.textContent = state.deviceName;
   el.autoDownloadToggle.checked = state.autoDownload;
-  updateVpnModeButton();
-  if (el.vpnModeBtn) {
-    el.vpnModeBtn.addEventListener('click', () => {
-      state.forceRelay = !state.forceRelay;
-      try {
-        localStorage.setItem('wd_force_relay', String(state.forceRelay));
-      } catch {}
-      if (!state.forceRelay) {
-        for (const p of state.peers.values()) {
-          p.p2pSlowFallback = false;
-        }
-      }
-      updateVpnModeButton();
-      broadcastTransportPref();
-      renderPeers();
-      updateConnectionBadge();
-      showToast(
-        state.forceRelay
-          ? 'VPN Mode ON — using fast encrypted TCP Relay'
-          : 'VPN Mode OFF — using direct WebRTC P2P',
-        3000
-      );
-    });
-  }
+  try {
+    localStorage.removeItem('wd_force_relay');
+  } catch {}
 
   el.themeBtn.addEventListener('click', () => {
     applyTheme(state.theme === 'dark' ? 'light' : 'dark');
