@@ -1,4 +1,4 @@
-const CACHE_NAME = 'warpdrop-v19';
+const CACHE_NAME = 'warpdrop-v20';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -7,7 +7,8 @@ const SHELL_ASSETS = [
   '/manifest.webmanifest',
   '/icon.svg',
   '/vendor/qr/qrcode.js',
-  '/vendor/qr/jsQR.js'
+  '/vendor/qr/jsQR.js',
+  '/vendor/pq/pq-crypto.js'
 ];
 
 self.addEventListener('install', (event) => {

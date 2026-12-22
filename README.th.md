@@ -8,13 +8,15 @@
 **`#PrivacyFirst`** — ไม่ต้องสมัครสมาชิก ไม่มีฐานข้อมูล ไม่เก็บไฟล์บนคลาวด์ ห้องแชร์ชั่วคราวเท่านั้น
 
 **[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
-**[ใช้งานผ่านเว็บได้ทันที: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[ดาวน์โหลดเวอร์ชันล่าสุด (v1.2.0)](https://github.com/Minta1234/WarpDrop/releases/latest)**
+**[ใช้งานผ่านเว็บได้ทันที: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[ดาวน์โหลดเวอร์ชันล่าสุด (v1.2.4)](https://github.com/Minta1234/WarpDrop/releases/latest)**
 
 </div>
 
 ---
 
-## ฟีเจอร์หลัก (v1.2.0)
+## ฟีเจอร์หลัก (v1.2.4)
+
+- **การเข้ารหัสและคุ้มครองไฟล์ระดับโพสต์ควอนตัม (`ML-KEM-768 + X25519 + AES-256-GCM`)**: ทุกการเชื่อมต่อสร้างกุญแจชั่วคราวแบบไฮบริดด้วย **NIST FIPS 203 `ML-KEM-768` + `X25519` + `HKDF-SHA-256`** เข้ารหัสทั้งข้อมูลควบคุม (ชื่อไฟล์, ขนาด, ข้อความ) และไฟล์ทีละ chunk (`64 KB`) ด้วย **`AES-256-GCM`** พร้อมผูกเลขลำดับ AAD และตรวจป้องกันไฟล์ขาด/ถูกดัดแปลง (แสดงป้าย **`PQ`** ข้างชื่อเครื่อง รองรับทั้ง HTTPS และ LAN HTTP ผ่าน `@noble/ciphers` fallback)
 
 - **แนวคิด `#PrivacyFirst`**: ไม่ต้องล็อกอิน ไม่มีการติดตาม และไม่มีการเก็บไฟล์บนเซิร์ฟเวอร์ ไฟล์ถูกส่งตรงระหว่างเครื่องผ่าน **WebRTC DataChannel** (chunk `64 KB` พร้อม flow control) และสลับเป็น **WebSocket Binary Relay** อัตโนมัติเมื่อเครือข่ายติด Firewall หรือ CGNAT
 - **รุ่นกินแรมน้อย (Low-RAM Edition: Tauri v2 + Go + OPFS)**: ตัวแอป Desktop **Rust/Tauri v2 (~4 MB)** คู่กับเซิร์ฟเวอร์ **Go (~7 MB)** และระบบ **OPFS (Origin Private File System)** สำหรับสตรีมไฟล์ใหญ่ (`>= 16 MB`) ลงดิสก์โดยตรง ช่วยให้กิน RAM น้อยมาก

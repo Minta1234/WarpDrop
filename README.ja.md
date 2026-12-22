@@ -8,13 +8,15 @@
 **`#PrivacyFirst`** — アカウント不要・データベース不要・クラウド保存なし・一時ルームのみ。
 
 **[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
-**[Web 版をすぐ使う: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[最新リリースをダウンロード (v1.2.0)](https://github.com/Minta1234/WarpDrop/releases/latest)**
+**[Web 版をすぐ使う: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[最新リリースをダウンロード (v1.2.4)](https://github.com/Minta1234/WarpDrop/releases/latest)**
 
 </div>
 
 ---
 
-## 主な機能 (v1.2.0)
+## 主な機能 (v1.2.4)
+
+- **耐量子ハイブリッド E2EE（`ML-KEM-768 + X25519 + AES-256-GCM`）**: ピアごとに **NIST FIPS 203 `ML-KEM-768` + `X25519` + `HKDF-SHA-256`** で一時鍵を生成し、制御メッセージ（ファイル名・サイズ・テキスト）と全 `64 KB` チャンクを **`AES-256-GCM`**（チャンク番号 AAD＋切り詰め検証）で保護します（接続端末に **`PQ`** バッジを表示。HTTPS および LAN HTTP 両対応）。
 
 - **`#PrivacyFirst` 設計**: ログイン不要・トラッキングなし・サーバー側へのファイル保存なし。`64 KB` チャンクとフロー制御を備えた **WebRTC DataChannel (P2P)** で直接転送し、厳しい NAT/CGNAT 環境では自動的に **WebSocket バイナリリレー** へ切り替わります。
 - **省メモリ版 (Low-RAM Edition: Tauri v2 + Go + OPFS)**: 軽量な **Rust/Tauri v2 (~4 MB)** デスクトップシェルと **Go (~7 MB)** 製 Personal サーバーを採用。`16 MB` 以上の受信ファイルは **OPFS (Origin Private File System)** 経由でディスクへ直接ストリーミングし、メモリ消費を最小限に抑えます。
