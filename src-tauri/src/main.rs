@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -83,6 +85,11 @@ const PRELOAD_SHIM: &str = r#"
     },
     checkForUpdates: () => invoke('check_for_updates'),
     downloadAndInstallUpdate: (url) => invoke('download_and_install_update', { url }),
+    pickSavePath: (defaultName) => invoke('pick_save_path', { defaultName }),
+    pickSaveFolder: () => invoke('pick_save_folder'),
+    beginFolderSave: (folderId, fileName) => invoke('begin_folder_save', { folderId, fileName }),
+    writeSaveChunk: (saveId, chunk) => invoke('write_save_chunk', { saveId, chunk }),
+    finishSaveFile: (saveId, cancel = false) => invoke('finish_save_file', { saveId, cancel: Boolean(cancel) }),
     onUpdateAvailable: (callback) => {
       let unlisten = null;
       let cancelled = false;
@@ -135,6 +142,9 @@ struct SharedState {
     go_server: Option<Child>,
     tunnel: Option<Child>,
     local_port: u16,
+    next_id: u64,
+    open_saves: HashMap<String, (File, PathBuf)>,
+    open_folders: HashMap<String, PathBuf>,
 }
 
 impl Default for SharedState {
@@ -150,6 +160,9 @@ impl Default for SharedState {
             go_server: None,
             tunnel: None,
             local_port: 0,
+            next_id: 1,
+            open_saves: HashMap::new(),
+            open_folders: HashMap::new(),
         }
     }
 }
@@ -306,6 +319,8 @@ fn cleanup_processes(state: &AppState) {
         kill_child(&mut guard.tunnel);
         kill_child(&mut guard.go_server);
         guard.local_port = 0;
+        guard.open_saves.clear();
+        guard.open_folders.clear();
     }
 }
 
@@ -1434,6 +1449,193 @@ async fn download_and_install_update(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavePickResult {
+    canceled: bool,
+    save_id: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderPickResult {
+    canceled: bool,
+    folder_id: Option<String>,
+    path: Option<String>,
+}
+
+fn sanitize_save_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "warpdrop-file".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn next_handle_id(guard: &mut SharedState, prefix: &str) -> String {
+    let id = guard.next_id;
+    guard.next_id = guard.next_id.wrapping_add(1);
+    format!("{prefix}-{id}")
+}
+
+#[tauri::command]
+async fn pick_save_path(
+    state: State<'_, AppState>,
+    default_name: String,
+) -> Result<SavePickResult, String> {
+    let clean_name = sanitize_save_filename(&default_name);
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_file_name(&clean_name)
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(path) = chosen else {
+        return Ok(SavePickResult {
+            canceled: true,
+            save_id: None,
+            path: None,
+        });
+    };
+
+    let file = File::create(&path).map_err(|e| format!("Failed to create file: {e}"))?;
+    let path_str = path.to_string_lossy().to_string();
+    let save_id = {
+        let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+        let id = next_handle_id(&mut guard, "save");
+        guard.open_saves.insert(id.clone(), (file, path));
+        id
+    };
+
+    Ok(SavePickResult {
+        canceled: false,
+        save_id: Some(save_id),
+        path: Some(path_str),
+    })
+}
+
+#[tauri::command]
+async fn pick_save_folder(state: State<'_, AppState>) -> Result<FolderPickResult, String> {
+    let chosen = tauri::async_runtime::spawn_blocking(|| rfd::FileDialog::new().pick_folder())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let Some(dir) = chosen else {
+        return Ok(FolderPickResult {
+            canceled: true,
+            folder_id: None,
+            path: None,
+        });
+    };
+
+    let path_str = dir.to_string_lossy().to_string();
+    let folder_id = {
+        let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+        let id = next_handle_id(&mut guard, "dir");
+        guard.open_folders.insert(id.clone(), dir);
+        id
+    };
+
+    Ok(FolderPickResult {
+        canceled: false,
+        folder_id: Some(folder_id),
+        path: Some(path_str),
+    })
+}
+
+#[tauri::command]
+fn begin_folder_save(
+    state: State<'_, AppState>,
+    folder_id: String,
+    file_name: String,
+) -> Result<SavePickResult, String> {
+    let dir = {
+        let guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+        guard
+            .open_folders
+            .get(&folder_id)
+            .cloned()
+            .ok_or_else(|| "Folder selection expired".to_string())?
+    };
+
+    let clean_name = sanitize_save_filename(&file_name);
+    let target = dir.join(&clean_name);
+    let file = File::create(&target).map_err(|e| format!("Failed to create file: {e}"))?;
+    let path_str = target.to_string_lossy().to_string();
+    let save_id = {
+        let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+        let id = next_handle_id(&mut guard, "save");
+        guard.open_saves.insert(id.clone(), (file, target));
+        id
+    };
+
+    Ok(SavePickResult {
+        canceled: false,
+        save_id: Some(save_id),
+        path: Some(path_str),
+    })
+}
+
+#[tauri::command]
+async fn write_save_chunk(
+    state: State<'_, AppState>,
+    save_id: String,
+    chunk: String,
+) -> Result<bool, String> {
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let bytes = BASE64
+            .decode(chunk.as_bytes())
+            .map_err(|e| format!("Invalid chunk encoding: {e}"))?;
+        let mut guard = state_clone
+            .lock()
+            .map_err(|_| "State lock poisoned".to_string())?;
+        let (file, _) = guard
+            .open_saves
+            .get_mut(&save_id)
+            .ok_or_else(|| "Save handle not found".to_string())?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("Write failed: {e}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn finish_save_file(
+    state: State<'_, AppState>,
+    save_id: String,
+    cancel: bool,
+) -> Result<bool, String> {
+    let removed = {
+        let mut guard = state.lock().map_err(|_| "State lock poisoned".to_string())?;
+        guard.open_saves.remove(&save_id)
+    };
+    if let Some((mut file, path)) = removed {
+        let _ = file.flush();
+        drop(file);
+        if cancel {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -1474,7 +1676,12 @@ fn main() {
             retry_tunnel,
             open_external,
             check_for_updates,
-            download_and_install_update
+            download_and_install_update,
+            pick_save_path,
+            pick_save_folder,
+            begin_folder_save,
+            write_save_chunk,
+            finish_save_file
         ])
         .setup(|app| {
             let url = PRODUCTION_URL.parse().expect("valid production URL");

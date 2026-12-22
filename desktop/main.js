@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, dialog } = require('electron');
 const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -719,6 +719,72 @@ async function activateMode(mode) {
 }
 
 ipcMain.handle('warpdrop:switch-mode', (_event, mode) => activateMode(mode));
+const openSaveHandles = new Map();
+const openFolderHandles = new Map();
+let saveSeq = 1;
+
+function sanitizeSaveName(name) {
+  const cleaned = String(name || '')
+    .trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+  return cleaned || 'warpdrop-file';
+}
+
+ipcMain.handle('warpdrop:pick-save-path', async (_event, defaultName) => {
+  const res = await dialog.showSaveDialog(mainWindow, {
+    defaultPath: sanitizeSaveName(defaultName)
+  });
+  if (res.canceled || !res.filePath) {
+    return { canceled: true, saveId: null, path: null };
+  }
+  const fd = fs.openSync(res.filePath, 'w');
+  const saveId = `save-${saveSeq++}`;
+  openSaveHandles.set(saveId, { fd, filePath: res.filePath });
+  return { canceled: false, saveId, path: res.filePath };
+});
+
+ipcMain.handle('warpdrop:pick-save-folder', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openDirectory', 'createDirectory']
+  });
+  if (res.canceled || !res.filePaths || !res.filePaths.length) {
+    return { canceled: true, folderId: null, path: null };
+  }
+  const folderPath = res.filePaths[0];
+  const folderId = `dir-${saveSeq++}`;
+  openFolderHandles.set(folderId, folderPath);
+  return { canceled: false, folderId, path: folderPath };
+});
+
+ipcMain.handle('warpdrop:begin-folder-save', (_event, folderId, fileName) => {
+  const dir = openFolderHandles.get(folderId);
+  if (!dir) throw new Error('Folder selection expired');
+  const target = path.join(dir, sanitizeSaveName(fileName));
+  const fd = fs.openSync(target, 'w');
+  const saveId = `save-${saveSeq++}`;
+  openSaveHandles.set(saveId, { fd, filePath: target });
+  return { canceled: false, saveId, path: target };
+});
+
+ipcMain.handle('warpdrop:write-save-chunk', (_event, saveId, chunkB64) => {
+  const handle = openSaveHandles.get(saveId);
+  if (!handle) throw new Error('Save handle not found');
+  const buf = Buffer.from(chunkB64, 'base64');
+  fs.writeSync(handle.fd, buf);
+  return true;
+});
+
+ipcMain.handle('warpdrop:finish-save-file', (_event, saveId, cancel) => {
+  const handle = openSaveHandles.get(saveId);
+  if (!handle) return true;
+  openSaveHandles.delete(saveId);
+  try { fs.closeSync(handle.fd); } catch {}
+  if (cancel) {
+    try { fs.unlinkSync(handle.filePath); } catch {}
+  }
+  return true;
+});
+
 ipcMain.handle('warpdrop:open-external', (_event, targetUrl) => {
   if (typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)) {
     shell.openExternal(targetUrl);

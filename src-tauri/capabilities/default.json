@@ -23,6 +23,11 @@
     "allow-retry-tunnel",
     "allow-open-external",
     "allow-check-for-updates",
-    "allow-download-and-install-update"
+    "allow-download-and-install-update",
+    "allow-pick-save-path",
+    "allow-pick-save-folder",
+    "allow-begin-folder-save",
+    "allow-write-save-chunk",
+    "allow-finish-save-file"
   ]
 }

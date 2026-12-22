@@ -87,7 +87,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="1.2.7"
+            VER="1.2.8"
           fi
           echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
           sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true

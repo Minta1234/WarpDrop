@@ -16,7 +16,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.2.7';
+const APP_VERSION = '1.2.8';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const P2P_CHUNK_SIZE = 16 * 1024; // VPN MTU-safe WebRTC SCTP frame size
 const RELAY_CHUNK_SIZE = 128 * 1024; // fast TCP WebSocket frame size
@@ -69,6 +69,11 @@ function installTauriDesktopShim() {
     getPublicStatus: () => invoke('get_public_status'),
     retryTunnel: () => invoke('retry_tunnel'),
     openExternal: (url) => invoke('open_external', { url }),
+    pickSavePath: (defaultName) => invoke('pick_save_path', { defaultName }),
+    pickSaveFolder: () => invoke('pick_save_folder'),
+    beginFolderSave: (folderId, fileName) => invoke('begin_folder_save', { folderId, fileName }),
+    writeSaveChunk: (saveId, chunk) => invoke('write_save_chunk', { saveId, chunk }),
+    finishSaveFile: (saveId, cancel = false) => invoke('finish_save_file', { saveId, cancel: Boolean(cancel) }),
     onPublicStatus: (callback) => {
       if (!listen) return () => {};
       let unlisten = null;
@@ -1905,7 +1910,18 @@ function triggerAnchorDownload(url, filename) {
   a.remove();
 }
 
-async function saveTransferFile({ url, name, mime, blob }) {
+async function streamBlobToDesktopHandle(srcBlob, saveId, desktop) {
+  const SLICE = 512 * 1024;
+  for (let offset = 0; offset < srcBlob.size; offset += SLICE) {
+    const slice = srcBlob.slice(offset, offset + SLICE);
+    const buf = await slice.arrayBuffer();
+    await desktop.writeSaveChunk(saveId, bytesToB64(new Uint8Array(buf)));
+  }
+  await desktop.finishSaveFile(saveId, false);
+}
+
+async function saveTransferFile({ url, name, mime, blob }, options = {}) {
+  const chooseLocation = Boolean(options && options.chooseLocation);
   const filename = name || 'download';
   const fileMime = mime || (blob && blob.type) || 'application/octet-stream';
 
@@ -1971,6 +1987,49 @@ async function saveTransferFile({ url, name, mime, blob }) {
           await navigator.share({ files: [fileObj], title: filename });
           return true;
         }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return false;
+      }
+    }
+  } else if (chooseLocation) {
+    let srcBlob = blob || null;
+    if (!srcBlob && url) {
+      try {
+        srcBlob = await (await fetch(url)).blob();
+      } catch {
+        srcBlob = null;
+      }
+    }
+
+    const desktop = window.warpdropDesktop;
+    if (srcBlob && desktop && typeof desktop.pickSavePath === 'function') {
+      let saveId = null;
+      try {
+        const pick = await desktop.pickSavePath(filename);
+        if (!pick || pick.canceled || !pick.saveId) {
+          return false;
+        }
+        saveId = pick.saveId;
+        await streamBlobToDesktopHandle(srcBlob, saveId, desktop);
+        saveId = null;
+        showToast(`Saved to ${pick.path}`, 3500);
+        return true;
+      } catch (err) {
+        if (saveId) {
+          try { await desktop.finishSaveFile(saveId, true); } catch {}
+        }
+        showToast(`Save failed: ${(err && err.message) || err}`, 4000);
+        return false;
+      }
+    }
+
+    if (srcBlob && typeof window.showSaveFilePicker === 'function') {
+      try {
+        const handle = await window.showSaveFilePicker({ suggestedName: filename });
+        const writable = await handle.createWritable();
+        await srcBlob.stream().pipeTo(writable);
+        showToast(`Saved ${handle.name || filename}`, 3000);
+        return true;
       } catch (err) {
         if (err && err.name === 'AbortError') return false;
       }
@@ -2192,17 +2251,12 @@ function buildFeedNode(item) {
       viewBtn.onclick = () => openLightbox(item.url, item.name, item.mime, item.blob);
       btns.appendChild(viewBtn);
     }
-    const dl = document.createElement('a');
-    dl.href = item.url;
-    dl.download = item.name;
+    const dl = document.createElement('button');
+    dl.type = 'button';
     dl.className = 'btn btn-solid btn-sm';
     dl.textContent = 'Save';
-    if (isNativeApp()) {
-      dl.onclick = (e) => {
-        e.preventDefault();
-        saveTransferFile(item);
-      };
-    }
+    dl.title = 'Choose where to save';
+    dl.onclick = () => saveTransferFile(item, { chooseLocation: true });
     btns.appendChild(dl);
   }
   const delBtn = document.createElement('button');
@@ -2236,12 +2290,12 @@ function openLightbox(url, name, mime, blob) {
   el.lightboxTitle.textContent = name;
   el.lightboxDownload.href = url;
   el.lightboxDownload.download = name;
-  el.lightboxDownload.onclick = isNativeApp()
-    ? (e) => {
-        e.preventDefault();
-        if (state.lightboxItem) saveTransferFile(state.lightboxItem);
-      }
-    : null;
+  el.lightboxDownload.onclick = (e) => {
+    e.preventDefault();
+    if (state.lightboxItem) {
+      saveTransferFile(state.lightboxItem, { chooseLocation: true });
+    }
+  };
   el.lightboxModal.classList.remove('hidden');
 }
 
@@ -2809,13 +2863,60 @@ function initEvents() {
     const files = Array.from(state.transfers.values()).filter(
       (t) => t.kind === 'file' && t.direction === 'received' && t.status === 'done' && (t.url || t.blob)
     );
+    if (!files.length) return;
     if (isNativeApp()) {
       for (const f of files) {
         await saveTransferFile(f);
       }
-    } else {
-      files.forEach((f, idx) => setTimeout(() => triggerDownload(f.url, f.name, f.mime, f.blob), idx * 180));
+      return;
     }
+
+    const desktop = window.warpdropDesktop;
+    if (desktop && typeof desktop.pickSaveFolder === 'function') {
+      try {
+        const folder = await desktop.pickSaveFolder();
+        if (!folder || folder.canceled || !folder.folderId) return;
+        let savedCount = 0;
+        for (const f of files) {
+          const srcBlob = f.blob || (f.url ? await (await fetch(f.url)).blob() : null);
+          if (!srcBlob) continue;
+          const start = await desktop.beginFolderSave(folder.folderId, f.name);
+          if (!start || !start.saveId) continue;
+          try {
+            await streamBlobToDesktopHandle(srcBlob, start.saveId, desktop);
+            savedCount += 1;
+          } catch {
+            try { await desktop.finishSaveFile(start.saveId, true); } catch {}
+          }
+        }
+        showToast(`Saved ${savedCount} file${savedCount === 1 ? '' : 's'} to ${folder.path}`, 4000);
+        return;
+      } catch (err) {
+        showToast(`Save failed: ${(err && err.message) || err}`, 4000);
+        return;
+      }
+    }
+
+    if (typeof window.showDirectoryPicker === 'function') {
+      try {
+        const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+        let savedCount = 0;
+        for (const f of files) {
+          const srcBlob = f.blob || (f.url ? await (await fetch(f.url)).blob() : null);
+          if (!srcBlob) continue;
+          const fileHandle = await dirHandle.getFileHandle(f.name || 'download', { create: true });
+          const writable = await fileHandle.createWritable();
+          await srcBlob.stream().pipeTo(writable);
+          savedCount += 1;
+        }
+        showToast(`Saved ${savedCount} file${savedCount === 1 ? '' : 's'} to ${dirHandle.name}`, 4000);
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+
+    files.forEach((f, idx) => setTimeout(() => triggerAnchorDownload(f.url, f.name), idx * 180));
   });
   el.clearFeedBtn.addEventListener('click', () => {
     for (const t of state.transfers.values()) {

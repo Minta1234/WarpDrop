@@ -10,6 +10,11 @@ fn main() {
                 "open_external",
                 "check_for_updates",
                 "download_and_install_update",
+                "pick_save_path",
+                "pick_save_folder",
+                "begin_folder_save",
+                "write_save_chunk",
+                "finish_save_file",
             ]),
         ),
     )
