@@ -8,13 +8,13 @@
 **`#PrivacyFirst`** — アカウント不要・データベース不要・クラウド保存なし・一時ルームのみ。
 
 **[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
-**[Web 版をすぐ使う: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[最新リリースをダウンロード (v1.2.5)](https://github.com/Minta1234/WarpDrop/releases/latest)**
+**[Web 版をすぐ使う: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[最新リリースをダウンロード (v1.2.6)](https://github.com/Minta1234/WarpDrop/releases/latest)**
 
 </div>
 
 ---
 
-## 主な機能 (v1.2.5)
+## 主な機能 (v1.2.6)
 
 - **耐量子ハイブリッド E2EE（`ML-KEM-768 + X25519 + AES-256-GCM`）**: ピアごとに **NIST FIPS 203 `ML-KEM-768` + `X25519` + `HKDF-SHA-256`** で一時鍵を生成し、制御メッセージ（ファイル名・サイズ・テキスト）と全 `64 KB` チャンクを **`AES-256-GCM`**（チャンク番号 AAD＋切り詰め検証）で保護します（接続端末に **`PQ`** バッジを表示。HTTPS および LAN HTTP 両対応）。
 

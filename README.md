@@ -8,13 +8,13 @@ Powered by **WebRTC P2P** with automatic **WebSocket Binary Relay**, **QR Code**
 **`#PrivacyFirst`** — No accounts. No database. No cloud file storage. Ephemeral rooms only.
 
 **[English](README.md)** • **[ภาษาไทย](README.th.md)** • **[日本語](README.ja.md)**  
-**[Live Web App: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[Download Latest Release (v1.2.5)](https://github.com/Minta1234/WarpDrop/releases/latest)**
+**[Live Web App: warpdrop.minta1234.com](https://warpdrop.minta1234.com)** • **[Download Latest Release (v1.2.6)](https://github.com/Minta1234/WarpDrop/releases/latest)**
 
 </div>
 
 ---
 
-## Features (v1.2.5)
+## Features (v1.2.6)
 
 - **Post-Quantum Hybrid E2EE (`ML-KEM-768 + X25519 + AES-256-GCM`)**: Every peer session derives an ephemeral 256-bit key via **NIST FIPS 203 `ML-KEM-768` + `X25519` + `HKDF-SHA-256`**. Control messages (filenames, sizes, text) and every `64 KB` file chunk are encrypted with **`AES-256-GCM`** + per-chunk sequence AAD and anti-truncation verification (`PQ` badge shown beside connected devices; works on HTTPS and plain HTTP LAN via `@noble/ciphers` fallback).
 

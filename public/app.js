@@ -16,7 +16,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.2.5';
+const APP_VERSION = '1.2.6';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -1779,6 +1779,7 @@ async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
 
   const elapsedSec = Math.max(0.001, (performance.now() - incoming.startTime) / 1000);
   item.url = url;
+  item.blob = blob;
   item.opfsName = opfsName;
   item.progress = 100;
   item.speedBps = incoming.received / elapsedSec;
@@ -1787,17 +1788,101 @@ async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
   showToast(isPq ? `Received ${item.name} (PQ-E2EE)` : `Received ${item.name}`);
 
   if (state.autoDownload) {
-    triggerDownload(url, item.name);
+    saveTransferFile({ url, name: item.name, mime: item.mime, blob });
   }
 }
 
-function triggerDownload(url, filename) {
+function triggerAnchorDownload(url, filename) {
   const a = document.createElement('a');
   a.href = url;
   a.download = filename || 'download';
   document.body.appendChild(a);
   a.click();
   a.remove();
+}
+
+async function saveTransferFile({ url, name, mime, blob }) {
+  const filename = name || 'download';
+  const fileMime = mime || (blob && blob.type) || 'application/octet-stream';
+
+  if (isNativeApp()) {
+    let srcBlob = blob || null;
+    if (!srcBlob && url) {
+      try {
+        srcBlob = await (await fetch(url)).blob();
+      } catch {
+        srcBlob = null;
+      }
+    }
+
+    const cap = window.Capacitor;
+    const fileSaver = cap && cap.Plugins && cap.Plugins.FileSaver;
+    if (srcBlob && fileSaver && typeof fileSaver.saveBegin === 'function') {
+      let saveId = null;
+      try {
+        showToast(`Saving ${filename}...`, 2000);
+        const begin = await fileSaver.saveBegin({});
+        if (!begin || !begin.ok || !begin.saveId) {
+          throw new Error((begin && begin.error) || 'saveBegin failed');
+        }
+        saveId = begin.saveId;
+
+        const SLICE = 256 * 1024;
+        for (let offset = 0; offset < srcBlob.size; offset += SLICE) {
+          const slice = srcBlob.slice(offset, offset + SLICE);
+          const buf = await slice.arrayBuffer();
+          const chunkRes = await fileSaver.saveChunk({
+            saveId,
+            chunk: bytesToB64(new Uint8Array(buf))
+          });
+          if (!chunkRes || !chunkRes.ok) {
+            throw new Error((chunkRes && chunkRes.error) || 'saveChunk failed');
+          }
+        }
+
+        const fin = await fileSaver.saveFinish({
+          saveId,
+          name: filename,
+          mime: fileMime
+        });
+        saveId = null;
+        if (!fin || !fin.ok) {
+          throw new Error((fin && fin.error) || 'saveFinish failed');
+        }
+        showToast(`Saved to ${fin.location || 'Downloads'}: ${filename}`, 3500);
+        return true;
+      } catch (err) {
+        if (saveId && typeof fileSaver.saveCancel === 'function') {
+          try { await fileSaver.saveCancel({ saveId }); } catch {}
+        }
+        showToast(`Save failed: ${(err && err.message) || err}`, 4000);
+      }
+    }
+
+    // Fallback for iOS or older APKs without native FileSaver plugin: Web Share API
+    if (srcBlob && typeof navigator.share === 'function' && typeof File === 'function') {
+      try {
+        const fileObj = new File([srcBlob], filename, { type: fileMime });
+        if (!navigator.canShare || navigator.canShare({ files: [fileObj] })) {
+          await navigator.share({ files: [fileObj], title: filename });
+          return true;
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return false;
+      }
+    }
+  }
+
+  if (url) {
+    triggerAnchorDownload(url, filename);
+    return true;
+  }
+  showToast('File unavailable to save');
+  return false;
+}
+
+function triggerDownload(url, filename, mime, blob) {
+  return saveTransferFile({ url, name: filename, mime, blob });
 }
 
 // ---------------------------------------------------------------------------
@@ -1886,6 +1971,7 @@ function removeFeedItem(itemId) {
     if (item.opfsName) {
       removeOpfsEntry(item.opfsName);
     }
+    item.blob = null;
   }
   state.transfers.delete(itemId);
   state.feedOrder = state.feedOrder.filter((id) => id !== itemId);
@@ -1964,7 +2050,7 @@ function buildFeedNode(item) {
     img.src = item.url;
     img.alt = item.name;
     img.className = 'feed-thumb';
-    img.onclick = () => openLightbox(item.url, item.name);
+    img.onclick = () => openLightbox(item.url, item.name, item.mime, item.blob);
     top.appendChild(img);
   } else {
     const ext = document.createElement('div');
@@ -1998,7 +2084,7 @@ function buildFeedNode(item) {
       viewBtn.type = 'button';
       viewBtn.className = 'btn btn-outline btn-sm';
       viewBtn.textContent = 'View';
-      viewBtn.onclick = () => openLightbox(item.url, item.name);
+      viewBtn.onclick = () => openLightbox(item.url, item.name, item.mime, item.blob);
       btns.appendChild(viewBtn);
     }
     const dl = document.createElement('a');
@@ -2006,6 +2092,12 @@ function buildFeedNode(item) {
     dl.download = item.name;
     dl.className = 'btn btn-solid btn-sm';
     dl.textContent = 'Save';
+    if (isNativeApp()) {
+      dl.onclick = (e) => {
+        e.preventDefault();
+        saveTransferFile(item);
+      };
+    }
     btns.appendChild(dl);
   }
   const delBtn = document.createElement('button');
@@ -2033,11 +2125,18 @@ function buildFeedNode(item) {
   return card;
 }
 
-function openLightbox(url, name) {
+function openLightbox(url, name, mime, blob) {
+  state.lightboxItem = { url, name, mime, blob };
   el.lightboxImg.src = url;
   el.lightboxTitle.textContent = name;
   el.lightboxDownload.href = url;
   el.lightboxDownload.download = name;
+  el.lightboxDownload.onclick = isNativeApp()
+    ? (e) => {
+        e.preventDefault();
+        if (state.lightboxItem) saveTransferFile(state.lightboxItem);
+      }
+    : null;
   el.lightboxModal.classList.remove('hidden');
 }
 
@@ -2577,16 +2676,23 @@ function initEvents() {
   });
 
   // Feed actions
-  el.saveAllBtn.addEventListener('click', () => {
+  el.saveAllBtn.addEventListener('click', async () => {
     const files = Array.from(state.transfers.values()).filter(
-      (t) => t.kind === 'file' && t.direction === 'received' && t.status === 'done' && t.url
+      (t) => t.kind === 'file' && t.direction === 'received' && t.status === 'done' && (t.url || t.blob)
     );
-    files.forEach((f, idx) => setTimeout(() => triggerDownload(f.url, f.name), idx * 180));
+    if (isNativeApp()) {
+      for (const f of files) {
+        await saveTransferFile(f);
+      }
+    } else {
+      files.forEach((f, idx) => setTimeout(() => triggerDownload(f.url, f.name, f.mime, f.blob), idx * 180));
+    }
   });
   el.clearFeedBtn.addEventListener('click', () => {
     for (const t of state.transfers.values()) {
       if (t.url) URL.revokeObjectURL(t.url);
       if (t.opfsName) removeOpfsEntry(t.opfsName);
+      t.blob = null;
     }
     cleanupOpfsTemp();
     state.transfers.clear();

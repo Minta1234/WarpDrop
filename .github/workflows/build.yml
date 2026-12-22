@@ -87,7 +87,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="1.2.5"
+            VER="1.2.6"
           fi
           echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
           sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
@@ -377,6 +377,7 @@ jobs:
           JAVA_DIR="android/app/src/main/java/com/minta1234/WarpDrop"
           mkdir -p "$JAVA_DIR"
           cp scripts/android/ApkUpdaterPlugin.java "$JAVA_DIR/ApkUpdaterPlugin.java"
+          cp scripts/android/FileSaverPlugin.java "$JAVA_DIR/FileSaverPlugin.java"
           cp scripts/android/MainActivity.java "$JAVA_DIR/MainActivity.java"
           npx cap sync android
 
@@ -385,9 +386,13 @@ jobs:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            mkdir -p "$HOME/.android"
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
-            echo "Loaded Android signing keystore from ANDROID_KEYSTORE_BASE64 secret."
+            mkdir -p "$HOME/.android" "$HOME/.config/.android" android/app
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > android/app/warpdrop-signing.keystore
+            cp android/app/warpdrop-signing.keystore "$HOME/.android/debug.keystore"
+            cp android/app/warpdrop-signing.keystore "$HOME/.config/.android/debug.keystore"
+            keytool -list -v -keystore android/app/warpdrop-signing.keystore -storepass android | grep -E "Alias|Owner|SHA256"
+            printf '\nandroid {\n    signingConfigs {\n        debug {\n            storeFile file("warpdrop-signing.keystore")\n            storePassword "android"\n            keyAlias "androiddebugkey"\n            keyPassword "android"\n        }\n    }\n}\n' >> android/app/build.gradle
+            echo "Configured explicit Gradle signingConfigs.debug from ANDROID_KEYSTORE_BASE64."
           else
             echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not set; using ephemeral debug keystore."
           fi
@@ -397,6 +402,44 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+
+      - name: Verify APK signing certificate matches persistent keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            python3 -c '
+          import struct, hashlib, pathlib
+          data = pathlib.Path("android/app/build/outputs/apk/debug/app-debug.apk").read_bytes()
+          idx = data.rfind(b"APK Sig Block 42")
+          if idx < 0: raise SystemExit("Missing APK Sig Block 42")
+          size = struct.unpack("<Q", data[idx-8:idx])[0]
+          pos = idx + 16 - size
+          end = idx - 8
+          found = None
+          while pos < end:
+              pair_len = struct.unpack("<Q", data[pos:pos+8])[0]
+              pair_id = struct.unpack("<I", data[pos+8:pos+12])[0]
+              val = data[pos+12:pos+8+pair_len]
+              if pair_id in (0x7109871a, 0xf05368c0):
+                  for i in range(len(val) - 4):
+                      if val[i] == 0x30 and val[i+1] == 0x82:
+                          clen = (val[i+2] << 8) | val[i+3]
+                          if i + 4 + clen <= len(val) and 300 < clen < 2500:
+                              cert = val[i:i+4+clen]
+                              if b"WarpDrop" in cert:
+                                  h = hashlib.sha256(cert).hexdigest().upper()
+                                  found = ":".join(h[j:j+2] for j in range(0, len(h), 2))
+                                  break
+              if found: break
+              pos += 8 + pair_len
+          print("APK cert SHA256:", found)
+          expected = "5C:DE:65:8F:53:1C:AB:BC:5D:E9:1B:96:08:39:8B:D1:7F:BA:AC:CA:8E:7A:C5:4F:70:02:E0:7C:99:5F:3D:D2"
+          if found != expected:
+              raise SystemExit(f"ERROR: APK signing cert mismatch! Got {found}, expected {expected}")
+          print("Signing cert VERIFIED OK!")
+          '
+          fi
 
       - name: Copy & rename APK
         run: |
