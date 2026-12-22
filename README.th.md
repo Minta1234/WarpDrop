@@ -32,7 +32,7 @@
 
 | แพลตฟอร์ม | ไฟล์ | หมายเหตุ |
 |---|---|---|
-| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-portable.zip` | **แนะนำ** — Tauri v2 + Go (~11 MB) กินแรมน้อยมาก |
+| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-setup.exe` / `portable.zip` | **แนะนำ** — Tauri v2 + Go (~11 MB) กินแรมน้อยมาก |
 | **Windows (Electron)** | `WarpDrop-<version>-win-x64-setup.exe` / `portable.exe` | ตัวติดตั้งและ portable รุ่น Electron |
 | **Linux (Low-RAM)** | `WarpDrop-<version>-linux-x64-lowram.tar.gz` | Tauri v2 + Go กินแรมน้อยมาก |
 | **Linux (Electron)** | `WarpDrop-<version>-linux-x64.AppImage` / `.deb` | แพ็กเกจรุ่น Electron |

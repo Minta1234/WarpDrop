@@ -1,0 +1,13 @@
+{
+  "bundle": {
+    "resources": {
+      "../dist-go/warpdrop-server.exe": "warpdrop-server.exe",
+      "../public": "public"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "both"
+      }
+    }
+  }
+}

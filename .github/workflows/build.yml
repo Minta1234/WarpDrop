@@ -55,7 +55,7 @@ jobs:
           if-no-files-found: error
 
   build-windows-lowram:
-    name: Windows Low-RAM Edition (Tauri + Go .zip)
+    name: Windows Low-RAM Edition (Tauri + Go Setup & Portable)
     runs-on: windows-latest
     steps:
       - name: Checkout (SHA-256 repo compatible)
@@ -67,6 +67,11 @@ jobs:
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch --depth 1 origin "${{ github.ref }}"
           git checkout --force FETCH_HEAD
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -82,7 +87,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="1.2.0"
+            VER="1.2.2"
           fi
           echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
           sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
@@ -97,10 +102,10 @@ jobs:
           windres -i warpdrop-server.rc -O coff -o rsrc_windows_amd64.syso || true
           go build -ldflags="-s -w" -o ../dist-go/warpdrop-server.exe .
 
-      - name: Build Tauri v2 desktop binary
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+      - name: Build Tauri v2 desktop binary & NSIS installer
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
 
-      - name: Package Windows Low-RAM portable zip
+      - name: Package Windows Low-RAM installer & portable zip
         shell: pwsh
         run: |
           $stage = "dist-lowram/WarpDrop-LowRAM"
@@ -110,12 +115,17 @@ jobs:
           Copy-Item -Recurse -Force "public" "$stage/public"
           $zipPath = "dist-lowram/WarpDrop-$env:BUILD_VER-win-x64-lowram-portable.zip"
           Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found in src-tauri/target/release/bundle/nsis/" }
+          Copy-Item -Force $nsis.FullName "dist-lowram/WarpDrop-$env:BUILD_VER-win-x64-lowram-setup.exe"
 
-      - name: Upload Windows Low-RAM artifact
+      - name: Upload Windows Low-RAM artifacts
         uses: actions/upload-artifact@v4
         with:
           name: warpdrop-windows-lowram
-          path: dist-lowram/*.zip
+          path: |
+            dist-lowram/*.exe
+            dist-lowram/*.zip
           if-no-files-found: error
 
   build-linux:

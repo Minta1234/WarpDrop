@@ -32,7 +32,7 @@
 
 | プラットフォーム | ファイル | 備考 |
 |---|---|---|
-| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-portable.zip` | **推奨** — Tauri v2 + Go (~11 MB)、超省メモリ |
+| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-setup.exe` / `portable.zip` | **推奨** — Tauri v2 + Go (~11 MB)、超省メモリ |
 | **Windows (Electron)** | `WarpDrop-<version>-win-x64-setup.exe` / `portable.exe` | 従来版 Electron インストーラー / portable |
 | **Linux (Low-RAM)** | `WarpDrop-<version>-linux-x64-lowram.tar.gz` | Tauri v2 + Go、超省メモリ |
 | **Linux (Electron)** | `WarpDrop-<version>-linux-x64.AppImage` / `.deb` | 従来版 Electron パッケージ |

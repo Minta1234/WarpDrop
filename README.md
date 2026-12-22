@@ -32,7 +32,7 @@ Grab ready-to-use binaries from the [Releases page](https://github.com/Minta1234
 
 | Platform | File | Notes |
 |---|---|---|
-| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-portable.zip` | **Recommended** — Tauri v2 + Go (~11 MB), ultra-low RAM |
+| **Windows (Low-RAM)** | `WarpDrop-<version>-win-x64-lowram-setup.exe` / `portable.zip` | **Recommended** — Tauri v2 + Go (~11 MB), ultra-low RAM |
 | **Windows (Electron)** | `WarpDrop-<version>-win-x64-setup.exe` / `portable.exe` | Classic Electron installer & portable builds |
 | **Linux (Low-RAM)** | `WarpDrop-<version>-linux-x64-lowram.tar.gz` | Tauri v2 + Go, ultra-low RAM |
 | **Linux (Electron)** | `WarpDrop-<version>-linux-x64.AppImage` / `.deb` | Classic Electron packages |

@@ -275,7 +275,7 @@ fn cleanup_processes(state: &AppState) {
     }
 }
 
-fn find_go_server_binary() -> Option<PathBuf> {
+fn find_go_server_binary(app: &AppHandle) -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
         "warpdrop-server.exe"
     } else {
@@ -289,9 +289,28 @@ fn find_go_server_binary() -> Option<PathBuf> {
             candidates.push(dir.join("dist-go").join(exe_name));
         }
     }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join(exe_name));
+    }
     candidates.push(PathBuf::from("dist-go").join(exe_name));
     candidates.push(PathBuf::from("..").join("dist-go").join(exe_name));
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn find_public_dir(app: &AppHandle, server_bin: &PathBuf) -> Option<PathBuf> {
+    let mut candidates = vec![];
+    if let Some(bin_dir) = server_bin.parent() {
+        candidates.push(bin_dir.join("public"));
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("public"));
+    }
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(dir) = current_exe.parent() {
+            candidates.push(dir.join("public"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_dir())
 }
 
 fn find_cloudflared_binary() -> Option<PathBuf> {
@@ -861,11 +880,20 @@ fn spawn_cloudflared_tunnel(
 }
 
 fn start_go_personal_server(app: &AppHandle, state: &AppState, gen: u64) -> Result<u16, String> {
-    let bin = find_go_server_binary()
+    let bin = find_go_server_binary(app)
         .ok_or_else(|| "Go server binary not found (warpdrop-server.exe)".to_string())?;
     log_line(&format!("starting Go server: {}", bin.display()));
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(&bin);
+    if let Some(bin_dir) = bin.parent() {
+        if bin_dir.is_dir() {
+            cmd.current_dir(bin_dir);
+        }
+    }
+    if let Some(public_dir) = find_public_dir(app, &bin) {
+        log_line(&format!("using PUBLIC_DIR: {}", public_dir.display()));
+        cmd.env("PUBLIC_DIR", &public_dir);
+    }
     cmd.env("PORT", "0")
         .env("HOST", "0.0.0.0")
         .stdout(Stdio::piped())
