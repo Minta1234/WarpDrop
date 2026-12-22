@@ -8,7 +8,7 @@ import {
 // Constants & State
 // ---------------------------------------------------------------------------
 const PRODUCTION_ORIGIN = 'https://warpdrop.minta1234.com';
-const APP_VERSION = '1.2.2';
+const APP_VERSION = '1.2.3';
 const ROOM_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CHUNK_SIZE = 64 * 1024;
 const DC_HIGH_WATER = 2 * 1024 * 1024;
@@ -63,8 +63,20 @@ function installTauriDesktopShim() {
       listen('warpdrop:public-status', (ev) => callback(ev.payload)).then((fn) => { unlisten = fn; }).catch(() => {});
       return () => { if (unlisten) unlisten(); };
     },
-    onUpdateAvailable: () => () => {},
-    onUpdateProgress: () => () => {}
+    checkForUpdates: () => invoke('check_for_updates'),
+    downloadAndInstallUpdate: (url) => invoke('download_and_install_update', { url }),
+    onUpdateAvailable: (callback) => {
+      if (!listen) return () => {};
+      let unlisten = null;
+      listen('warpdrop:update-available', (ev) => callback(ev.payload)).then((fn) => { unlisten = fn; }).catch(() => {});
+      return () => { if (unlisten) unlisten(); };
+    },
+    onUpdateProgress: (callback) => {
+      if (!listen) return () => {};
+      let unlisten = null;
+      listen('warpdrop:update-progress', (ev) => callback(ev.payload)).then((fn) => { unlisten = fn; }).catch(() => {});
+      return () => { if (unlisten) unlisten(); };
+    }
   };
 }
 

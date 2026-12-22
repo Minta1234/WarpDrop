@@ -774,9 +774,12 @@ async function checkForUpdates() {
     const assets = Array.isArray(release.assets) ? release.assets : [];
     if (process.platform === 'win32') {
       const preferred = isPortable
-        ? assets.find((a) => /-portable\.exe$/i.test(a.name))
-        : assets.find((a) => /-setup\.exe$/i.test(a.name));
-      const fallback = assets.find((a) => /\.exe$/i.test(a.name));
+        ? assets.find((a) => /-portable\.exe$/i.test(a.name) && !/-lowram-/i.test(a.name))
+          || assets.find((a) => /-portable\.exe$/i.test(a.name))
+        : assets.find((a) => /-setup\.exe$/i.test(a.name) && !/-lowram-/i.test(a.name))
+          || assets.find((a) => /-setup\.exe$/i.test(a.name));
+      const fallback = assets.find((a) => /\.exe$/i.test(a.name) && !/-lowram-/i.test(a.name))
+        || assets.find((a) => /\.exe$/i.test(a.name));
       const winAsset = preferred || fallback;
       if (winAsset && winAsset.browser_download_url) {
         downloadUrl = winAsset.browser_download_url;
@@ -877,9 +880,11 @@ ipcMain.handle('warpdrop:download-install-update', async (_event, targetUrl) => 
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('warpdrop:update-progress', { percent: 100, state: 'installing', path: destPath });
     }
-    // Launch the downloaded installer or portable executable and exit this copy cleanly
-    const child = spawn(destPath, [], { detached: true, stdio: 'ignore' });
-    child.unref();
+    // Launch via shell.openPath (ShellExecuteExW) so UAC-elevated installers do not fail with EACCES
+    const openErr = await shell.openPath(destPath);
+    if (openErr) {
+      throw new Error(openErr);
+    }
     setTimeout(async () => {
       await shutdownAll();
       app.exit(0);

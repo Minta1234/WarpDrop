@@ -81,8 +81,42 @@ const PRELOAD_SHIM: &str = r#"
         if (unlisten) unlisten();
       };
     },
-    onUpdateAvailable: () => () => {},
-    onUpdateProgress: () => () => {}
+    checkForUpdates: () => invoke('check_for_updates'),
+    downloadAndInstallUpdate: (url) => invoke('download_and_install_update', { url }),
+    onUpdateAvailable: (callback) => {
+      let unlisten = null;
+      let cancelled = false;
+      waitForListen().then((listen) => {
+        if (cancelled) return;
+        listen('warpdrop:update-available', (ev) => callback(ev.payload))
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlisten = fn;
+          })
+          .catch(() => {});
+      }).catch(() => {});
+      return () => {
+        cancelled = true;
+        if (unlisten) unlisten();
+      };
+    },
+    onUpdateProgress: (callback) => {
+      let unlisten = null;
+      let cancelled = false;
+      waitForListen().then((listen) => {
+        if (cancelled) return;
+        listen('warpdrop:update-progress', (ev) => callback(ev.payload))
+          .then((fn) => {
+            if (cancelled) fn();
+            else unlisten = fn;
+          })
+          .catch(() => {});
+      }).catch(() => {});
+      return () => {
+        cancelled = true;
+        if (unlisten) unlisten();
+      };
+    }
   };
 })();
 "#;
@@ -1064,6 +1098,342 @@ fn retry_tunnel(app: AppHandle, state: State<'_, AppState>) -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInfo {
+    has_update: bool,
+    current_version: String,
+    latest_version: String,
+    download_url: String,
+    asset_name: String,
+    is_portable: bool,
+    can_auto_install: bool,
+    release_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DownloadResult {
+    ok: bool,
+    path: Option<String>,
+    error: Option<String>,
+}
+
+fn compare_semver(a: &str, b: &str) -> i32 {
+    let parse = |s: &str| -> Vec<i64> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|p| p.parse::<i64>().unwrap_or(0))
+            .collect()
+    };
+    let pa = parse(a);
+    let pb = parse(b);
+    let n = pa.len().max(pb.len());
+    for i in 0..n {
+        let va = *pa.get(i).unwrap_or(&0);
+        let vb = *pb.get(i).unwrap_or(&0);
+        if va != vb {
+            return if va > vb { 1 } else { -1 };
+        }
+    }
+    0
+}
+
+fn fetch_latest_release_json() -> Option<serde_json::Value> {
+    let curl_bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let endpoints = [
+        "https://warpdrop.minta1234.com/api/latest-release",
+        "https://api.github.com/repos/Minta1234/WarpDrop/releases/latest",
+    ];
+    for url in endpoints {
+        let mut cmd = Command::new(curl_bin);
+        cmd.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "10",
+            "-H",
+            "User-Agent: WarpDrop-Updater",
+            "-H",
+            "Accept: application/vnd.github+json",
+            url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        hide_console(&mut cmd);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if val.get("tag_name").and_then(|v| v.as_str()).is_some() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_update_download_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let dl = PathBuf::from(profile).join("Downloads");
+            if dl.is_dir() {
+                return dl;
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dl = PathBuf::from(home).join("Downloads");
+            if dl.is_dir() {
+                return dl;
+            }
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn extract_filename_from_url(url: &str) -> String {
+    let without_query = url.split('?').next().unwrap_or(url);
+    let raw = without_query
+        .rsplit('/')
+        .next()
+        .unwrap_or("WarpDrop-update.exe");
+    let sanitized: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if sanitized.is_empty() {
+        "WarpDrop-update.exe".to_string()
+    } else {
+        sanitized
+    }
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
+    let current_version = app.package_info().version.to_string();
+    let fallback = UpdateInfo {
+        has_update: false,
+        current_version: current_version.clone(),
+        latest_version: String::new(),
+        download_url: String::new(),
+        asset_name: String::new(),
+        is_portable: false,
+        can_auto_install: false,
+        release_url: "https://github.com/Minta1234/WarpDrop/releases/latest".to_string(),
+    };
+
+    let release_opt = tauri::async_runtime::spawn_blocking(fetch_latest_release_json)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(release) = release_opt else {
+        return Ok(fallback);
+    };
+
+    let latest_version = release
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let has_update = !latest_version.is_empty() && compare_semver(&latest_version, &current_version) > 0;
+    let release_url = release
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/Minta1234/WarpDrop/releases/latest")
+        .to_string();
+
+    let mut download_url = release_url.clone();
+    let mut asset_name = String::new();
+    let mut can_auto_install = false;
+
+    if let Some(assets) = release.get("assets").and_then(|v| v.as_array()) {
+        let find_asset = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+            for a in assets {
+                let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let url = a
+                    .get("browser_download_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !name.is_empty() && !url.is_empty() && pred(&name.to_ascii_lowercase()) {
+                    return Some((name.to_string(), url.to_string()));
+                }
+            }
+            None
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some((n, u)) = find_asset(&|n| n.ends_with("-lowram-setup.exe"))
+                .or_else(|| find_asset(&|n| n.ends_with("-setup.exe")))
+                .or_else(|| find_asset(&|n| n.ends_with(".exe")))
+            {
+                asset_name = n;
+                download_url = u;
+                can_auto_install = true;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Some((n, u)) = find_asset(&|n| n.ends_with("-lowram.tar.gz"))
+                .or_else(|| find_asset(&|n| n.ends_with(".appimage")))
+            {
+                asset_name = n;
+                download_url = u;
+                can_auto_install = false;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((n, u)) = find_asset(&|n| n.ends_with(".dmg")) {
+                asset_name = n;
+                download_url = u;
+                can_auto_install = false;
+            }
+        }
+    }
+
+    let info = UpdateInfo {
+        has_update,
+        current_version,
+        latest_version,
+        download_url,
+        asset_name,
+        is_portable: false,
+        can_auto_install,
+        release_url,
+    };
+
+    if info.has_update {
+        let _ = app.emit("warpdrop:update-available", info.clone());
+    }
+    Ok(info)
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<DownloadResult, String> {
+    if !url.starts_with("https://") {
+        return Ok(DownloadResult {
+            ok: false,
+            path: None,
+            error: Some("Invalid HTTPS download URL".to_string()),
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = state;
+        let _ = open_external(url);
+        return Ok(DownloadResult {
+            ok: true,
+            path: None,
+            error: None,
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app.emit(
+            "warpdrop:update-progress",
+            serde_json::json!({ "percent": 5, "state": "downloading" }),
+        );
+
+        let dest_path = resolve_update_download_dir().join(extract_filename_from_url(&url));
+        let dest_str = dest_path.to_string_lossy().to_string();
+        let url_clone = url.clone();
+        let dest_clone = dest_path.clone();
+
+        let dl_res = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let mut cmd = Command::new("curl.exe");
+            cmd.args([
+                "-sS",
+                "-L",
+                "--fail",
+                "--max-time",
+                "180",
+                "-H",
+                "User-Agent: WarpDrop-Updater",
+                "-o",
+                &dest_clone.to_string_lossy(),
+                &url_clone,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+            hide_console(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                let _ = std::fs::remove_file(&dest_clone);
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if err.is_empty() {
+                    format!("curl failed ({})", out.status)
+                } else {
+                    err
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+        if let Err(err) = dl_res {
+            let _ = app.emit(
+                "warpdrop:update-progress",
+                serde_json::json!({ "state": "error", "message": err }),
+            );
+            return Ok(DownloadResult {
+                ok: false,
+                path: None,
+                error: Some(err),
+            });
+        }
+
+        let _ = app.emit(
+            "warpdrop:update-progress",
+            serde_json::json!({ "percent": 100, "state": "installing", "path": dest_str }),
+        );
+
+        let mut launch = Command::new("cmd");
+        launch
+            .args(["/C", "start", "", &dest_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_console(&mut launch);
+        if let Err(e) = launch.spawn() {
+            return Ok(DownloadResult {
+                ok: false,
+                path: Some(dest_str),
+                error: Some(e.to_string()),
+            });
+        }
+
+        let app_exit = app.clone();
+        let state_exit = state.inner().clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            cleanup_processes(&state_exit);
+            app_exit.exit(0);
+        });
+
+        Ok(DownloadResult {
+            ok: true,
+            path: Some(dest_str),
+            error: None,
+        })
+    }
+}
+
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -1102,7 +1472,9 @@ fn main() {
             get_public_status,
             switch_mode,
             retry_tunnel,
-            open_external
+            open_external,
+            check_for_updates,
+            download_and_install_update
         ])
         .setup(|app| {
             let url = PRODUCTION_URL.parse().expect("valid production URL");

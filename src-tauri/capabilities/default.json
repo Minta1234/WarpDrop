@@ -21,6 +21,8 @@
     "allow-get-public-status",
     "allow-switch-mode",
     "allow-retry-tunnel",
-    "allow-open-external"
+    "allow-open-external",
+    "allow-check-for-updates",
+    "allow-download-and-install-update"
   ]
 }

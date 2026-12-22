@@ -8,6 +8,8 @@ fn main() {
                 "switch_mode",
                 "retry_tunnel",
                 "open_external",
+                "check_for_updates",
+                "download_and_install_update",
             ]),
         ),
     )
