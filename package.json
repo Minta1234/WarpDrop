@@ -1,6 +1,6 @@
 {
   "name": "warpdrop",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Fast P2P file, photo, and text transfer between phone and computer via WebRTC, QR Code, and CircleCode.",
   "author": {
     "name": "WarpDrop Corporate",
@@ -39,6 +39,8 @@
     "files": [
       "desktop/**/*",
       "public/**/*",
+      "build/icon.png",
+      "build/icon.ico",
       "server.js",
       "package.json",
       "node_modules/ws/**/*",
@@ -47,6 +49,7 @@
       "node_modules/@axphia/circlecode/**/*"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         { "target": "nsis", "arch": ["x64"] },
         { "target": "portable", "arch": ["x64"] }
@@ -55,6 +58,9 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
       "artifactName": "${productName}-${version}-win-${arch}-setup.${ext}"
     },
     "portable": {

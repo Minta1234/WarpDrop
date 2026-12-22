@@ -12,6 +12,7 @@ src-tauri/permissions/
 server-go/*.syso
 build/*
 !build/icon.png
+!build/icon.ico
 
 # Capacitor generated native projects (generated automatically in CI)
 /android/

@@ -633,6 +633,7 @@ function createWindow(url, initialSplashText) {
     minWidth: 420,
     minHeight: 560,
     title: 'WarpDrop',
+    icon: path.join(__dirname, '..', 'build', 'icon.png'),
     backgroundColor: '#f6f6f4',
     autoHideMenuBar: true,
     webPreferences: {
