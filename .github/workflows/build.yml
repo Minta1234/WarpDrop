@@ -2,15 +2,66 @@ name: Build Desktop & Mobile Apps
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: warpdrop-release
+  cancel-in-progress: false
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - name: Plan release from stable tags
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 --tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          latest=$(git tag --sort=-v:refname | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' | sed -n '1p' || true)
+          existing=$(git tag --points-at HEAD --sort=-v:refname | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' | sed -n '1p' || true)
+          latest=${latest:-v0.0.0}
+          publish=false
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            publish=true
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            publish=true
+            tag="$existing"
+            if [[ -z "$tag" ]]; then
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              patch=$((patch + 1))
+              if (( patch >= 100 )); then minor=$((minor + 1)); patch=0; fi
+              tag="v${major}.${minor}.${patch}"
+            fi
+          else
+            tag="v$(node -p "require('./package.json').version")"
+          fi
+          [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 1
+          if [[ "$publish" == true ]]; then
+            released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+            if grep -Fxq "$tag" <<< "$released"; then publish=false; fi
+          fi
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Planned $tag (publish=$publish)"
+
   build-windows:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: Windows Desktop (.exe)
     runs-on: windows-latest
     steps:
@@ -21,19 +72,21 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Sync version from git tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Sync release version
         shell: bash
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="$BUILD_VER"
           npm version "$VER" --no-git-tag-version --allow-same-version
 
       - name: Install dependencies
@@ -55,6 +108,9 @@ jobs:
           if-no-files-found: error
 
   build-windows-lowram:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: Windows Low-RAM Edition (Tauri + Go Setup & Portable)
     runs-on: windows-latest
     steps:
@@ -65,8 +121,11 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -81,16 +140,10 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Sync version from git tag
+      - name: Sync release version
         shell: bash
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER="1.3.0"
-          fi
-          echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
-          sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
+          VER="$BUILD_VER"
           sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${VER}\"/" src-tauri/tauri.conf.json || true
           sed -i "s/^version = \"[^\"]*\"/version = \"${VER}\"/" src-tauri/Cargo.toml || true
 
@@ -129,6 +182,9 @@ jobs:
           if-no-files-found: error
 
   build-linux:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: Linux Desktop (.AppImage / .deb)
     runs-on: ubuntu-latest
     steps:
@@ -139,19 +195,21 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Sync version from git tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Sync release version
         shell: bash
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="$BUILD_VER"
           npm version "$VER" --no-git-tag-version --allow-same-version
 
       - name: Install dependencies
@@ -173,6 +231,9 @@ jobs:
           if-no-files-found: error
 
   build-linux-lowram:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: Linux Low-RAM Edition (Tauri + Go .tar.gz)
     runs-on: ubuntu-latest
     steps:
@@ -183,8 +244,11 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Install Tauri Linux dependencies
         run: |
@@ -199,16 +263,10 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Sync version from git tag
+      - name: Sync release version
         shell: bash
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER="1.2.0"
-          fi
-          echo "BUILD_VER=${VER}" >> "$GITHUB_ENV"
-          sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
+          VER="$BUILD_VER"
           sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${VER}\"/" src-tauri/tauri.conf.json || true
           sed -i "s/^version = \"[^\"]*\"/version = \"${VER}\"/" src-tauri/Cargo.toml || true
 
@@ -238,6 +296,9 @@ jobs:
           if-no-files-found: error
 
   build-macos:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: macOS Desktop (.dmg / .zip)
     runs-on: macos-15
     steps:
@@ -248,19 +309,21 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Sync version from git tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Sync release version
         shell: bash
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="$BUILD_VER"
           npm version "$VER" --no-git-tag-version --allow-same-version
 
       - name: Install dependencies
@@ -284,6 +347,9 @@ jobs:
           if-no-files-found: error
 
   build-android:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: Android App (.apk)
     runs-on: ubuntu-latest
     steps:
@@ -294,8 +360,11 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -316,9 +385,8 @@ jobs:
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
           npx cap add android || true
           # Sync Android versionName & versionCode from git tag
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-            sed -i "s/const APP_VERSION = '.*';/const APP_VERSION = '${VER}';/" public/app.js || true
+          if [[ -n "$BUILD_VER" ]]; then
+            VER="$BUILD_VER"
             sed -i "s/versionName \".*\"/versionName \"${VER}\"/" android/app/build.gradle || true
             IFS='.' read -r MAJ MIN PAT <<< "$VER"
             VCODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
@@ -454,6 +522,9 @@ jobs:
           if-no-files-found: error
 
   build-ios:
+    needs: version
+    env:
+      BUILD_VER: ${{ needs.version.outputs.version }}
     name: iOS App (.ipa unsigned)
     runs-on: macos-15
     steps:
@@ -464,8 +535,11 @@ jobs:
         run: |
           git init --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 origin "${{ github.ref }}"
+          git fetch --depth 1 origin "$GITHUB_SHA"
           git checkout --force FETCH_HEAD
+          git remote remove origin
+          sed -i.bak "s/const APP_VERSION = '.*';/const APP_VERSION = '${BUILD_VER}';/" public/app.js
+          rm public/app.js.bak
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -508,6 +582,7 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath ios/build \
+            MARKETING_VERSION="$BUILD_VER" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -524,17 +599,10 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: >-
-      always() &&
-      startsWith(github.ref, 'refs/tags/v') &&
-      (needs.build-windows.result == 'success' ||
-       needs.build-windows-lowram.result == 'success' ||
-       needs.build-linux.result == 'success' ||
-       needs.build-linux-lowram.result == 'success' ||
-       needs.build-android.result == 'success' ||
-       needs.build-macos.result == 'success' ||
-       needs.build-ios.result == 'success')
-    needs: [build-windows, build-windows-lowram, build-linux, build-linux-lowram, build-macos, build-android, build-ios]
+    permissions:
+      contents: write
+    if: needs.version.outputs.publish == 'true'
+    needs: [version, build-windows, build-windows-lowram, build-linux, build-linux-lowram, build-macos, build-android, build-ios]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
@@ -543,9 +611,26 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Create tag on the exact commit that passed all seven builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            git fetch --depth 1 origin "refs/tags/$TAG"
+            test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          else
+            git push origin "$GITHUB_SHA:refs/tags/$TAG"
+          fi
+
       - name: Create Release and attach binaries
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           files: |
             release-assets/*.exe
