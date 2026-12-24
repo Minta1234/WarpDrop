@@ -1,5 +1,6 @@
 {
   "name": "warpdrop",
+  "homepage": "https://github.com/Minta1234/WarpDrop",
   "version": "1.3.0",
   "description": "Fast P2P file, photo, and text transfer between phone and computer via WebRTC, QR Code, and CircleCode.",
   "author": {
