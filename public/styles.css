@@ -160,6 +160,11 @@ html, body {
   border-color: var(--line-strong);
 }
 
+#updateBtn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .update-ready {
   background: var(--solid-bg);
   color: var(--solid-ink);
@@ -1031,6 +1036,10 @@ textarea:focus {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .topbar-right:has(#updateBtn:not(.hidden)) #deviceNameBtn {
+    display: none;
   }
 
   .chip {

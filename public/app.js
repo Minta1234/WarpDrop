@@ -3197,7 +3197,13 @@ function initEvents() {
   });
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    if (isNativeApp() || isDesktopApp()) {
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => regs.forEach((r) => r.unregister().catch(() => {})))
+        .catch(() => {});
+    } else {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
   }
 
   if (el.modePublicBtn && el.modePersonalBtn) {
@@ -3316,7 +3322,24 @@ function initEvents() {
       window.warpdropDesktop.checkForUpdates().then(renderUpdateButton).catch(() => {});
     }
   } else if (isNativeApp()) {
+    const brandLink = document.querySelector('.brand');
+    if (brandLink) {
+      brandLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        checkMobileAppUpdate({ force: true, manual: true });
+      });
+    }
     checkMobileAppUpdate();
+    setTimeout(() => checkMobileAppUpdate(), 4000);
+    window.addEventListener('warpdrop:resume', () => checkMobileAppUpdate());
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') checkMobileAppUpdate();
+    });
+    window.addEventListener('focus', () => checkMobileAppUpdate());
+    window.addEventListener('online', () => checkMobileAppUpdate({ force: true }));
+    setInterval(() => {
+      if (document.visibilityState === 'visible') checkMobileAppUpdate();
+    }, 90 * 1000);
   }
 
   if (window.warpdropDesktop && window.warpdropDesktop.onUpdateProgress) {
@@ -3343,63 +3366,152 @@ function compareSemver(a, b) {
 }
 
 async function fetchLatestReleaseInfo() {
-  const endpoints = [
-    `${PRODUCTION_ORIGIN}/api/latest-release`,
-    'https://api.github.com/repos/Minta1234/WarpDrop/releases/latest'
+  const requests = [
+    fetch(`${PRODUCTION_ORIGIN}/api/latest-release?t=${Date.now()}`, { cache: 'no-store' }),
+    fetch('https://api.github.com/repos/Minta1234/WarpDrop/releases/latest', {
+      cache: 'no-store',
+      headers: { Accept: 'application/vnd.github+json' }
+    })
   ];
-  for (const url of endpoints) {
+  const results = await Promise.allSettled(requests);
+  let best = null;
+  const hasApk = (rel) => Array.isArray(rel && rel.assets) && rel.assets.some((a) => /\.apk$/i.test(a.name) && a.browser_download_url);
+  for (const r of results) {
+    if (r.status !== 'fulfilled' || !r.value || !r.value.ok) continue;
     try {
-      const res = await fetch(url, {
-        headers: { Accept: 'application/vnd.github+json' }
-      });
-      if (!res.ok) continue;
-      const data = await res.json();
-      if (data && data.tag_name) return data;
+      const data = await r.value.json();
+      if (!data || !data.tag_name) continue;
+      if (!best) {
+        best = data;
+        continue;
+      }
+      const cmp = compareSemver(data.tag_name, best.tag_name);
+      if (cmp > 0 || (cmp === 0 && hasApk(data) && !hasApk(best))) {
+        best = data;
+      }
     } catch {
-      // try next endpoint
+      // ignore invalid json
     }
   }
-  return null;
+  return best;
 }
 
 let androidUpdaterListenerAttached = false;
+let mobileUpdateCheckInFlight = false;
+let lastMobileUpdateCheckAt = 0;
+let lastNotifiedMobileVersion = '';
 
-async function checkMobileAppUpdate() {
+async function checkMobileAppUpdate(opts = {}) {
   if (!isNativeApp() || !el.updateBtn) return;
-  try {
-    const release = await fetchLatestReleaseInfo();
-    if (!release) return;
-    const latestVersion = String(release.tag_name || '').replace(/^v/i, '');
-    if (!latestVersion || compareSemver(latestVersion, APP_VERSION) <= 0) return;
+  const force = Boolean(opts && opts.force);
+  const manual = Boolean(opts && opts.manual);
+  if (mobileUpdateCheckInFlight) return;
+  if (!force && Date.now() - lastMobileUpdateCheckAt < 15000) return;
+  mobileUpdateCheckInFlight = true;
+  lastMobileUpdateCheckAt = Date.now();
+  if (manual) showToast('Checking for updates...', 1800);
 
-    const assets = Array.isArray(release.assets) ? release.assets : [];
+  try {
     const cap = window.Capacitor;
     const platform = cap && typeof cap.getPlatform === 'function' ? cap.getPlatform() : '';
-    let downloadUrl = release.html_url || 'https://github.com/Minta1234/WarpDrop/releases/latest';
-    if (platform === 'android') {
-      const apk = assets.find((a) => /\.apk$/i.test(a.name));
-      if (apk && apk.browser_download_url) downloadUrl = apk.browser_download_url;
-    } else if (platform === 'ios') {
-      const ipa = assets.find((a) => /\.ipa$/i.test(a.name));
-      if (ipa && ipa.browser_download_url) downloadUrl = ipa.browser_download_url;
+    const apkUpdater = platform === 'android' && cap && cap.Plugins ? cap.Plugins.ApkUpdater : null;
+    const hasNativeChecker = !!(apkUpdater && typeof apkUpdater.checkForUpdate === 'function');
+    const hasNativeUpdater = !!(apkUpdater && typeof apkUpdater.downloadAndInstall === 'function');
+
+    const [nativeOutcome, jsOutcome] = await Promise.allSettled([
+      hasNativeChecker ? apkUpdater.checkForUpdate() : Promise.resolve(null),
+      fetchLatestReleaseInfo()
+    ]);
+
+    const nativeRes = nativeOutcome.status === 'fulfilled' && nativeOutcome.value ? nativeOutcome.value : null;
+    const jsRelease = jsOutcome.status === 'fulfilled' && jsOutcome.value ? jsOutcome.value : null;
+
+    const installedVersion = (nativeRes && nativeRes.currentVersion)
+      ? String(nativeRes.currentVersion).replace(/^v/i, '').trim()
+      : APP_VERSION;
+
+    let latestVersion = '';
+    let downloadUrl = '';
+    let releaseUrl = 'https://github.com/Minta1234/WarpDrop/releases/latest';
+    let hasPlatformAsset = false;
+
+    const considerCandidate = (ver, dlUrl, relUrl, hasAsset) => {
+      const clean = String(ver || '').replace(/^v/i, '').trim();
+      if (!clean) return;
+      if (!latestVersion) {
+        latestVersion = clean;
+        downloadUrl = dlUrl || relUrl || releaseUrl;
+        releaseUrl = relUrl || releaseUrl;
+        hasPlatformAsset = Boolean(hasAsset);
+        return;
+      }
+      const cmp = compareSemver(clean, latestVersion);
+      if (cmp > 0 || (cmp === 0 && hasAsset && !hasPlatformAsset)) {
+        latestVersion = clean;
+        downloadUrl = dlUrl || relUrl || releaseUrl;
+        releaseUrl = relUrl || releaseUrl;
+        hasPlatformAsset = Boolean(hasAsset);
+      }
+    };
+
+    if (nativeRes && nativeRes.ok && nativeRes.latestVersion) {
+      considerCandidate(
+        nativeRes.latestVersion,
+        nativeRes.downloadUrl,
+        nativeRes.releaseUrl,
+        Boolean(nativeRes.downloadUrl && /\.apk(\?|$)/i.test(nativeRes.downloadUrl))
+      );
+    }
+
+    if (jsRelease && jsRelease.tag_name) {
+      const assets = Array.isArray(jsRelease.assets) ? jsRelease.assets : [];
+      let dlUrl = jsRelease.html_url || releaseUrl;
+      let matched = false;
+      if (platform === 'android') {
+        const apk = assets.find((a) => /\.apk$/i.test(a.name) && a.browser_download_url);
+        if (apk) {
+          dlUrl = apk.browser_download_url;
+          matched = true;
+        }
+      } else if (platform === 'ios') {
+        const ipa = assets.find((a) => /\.ipa$/i.test(a.name) && a.browser_download_url);
+        if (ipa) {
+          dlUrl = ipa.browser_download_url;
+          matched = true;
+        }
+      } else {
+        matched = true;
+      }
+      considerCandidate(jsRelease.tag_name, dlUrl, jsRelease.html_url, matched);
+    }
+
+    if (!latestVersion) {
+      if (manual) showToast('Could not check updates — check internet', 2500);
+      return;
+    }
+
+    if (compareSemver(latestVersion, installedVersion) <= 0) {
+      if (manual) showToast(`WarpDrop v${installedVersion} is up to date`, 2500);
+      return;
+    }
+
+    if (platform === 'android' && !hasPlatformAsset && !manual) {
+      return;
     }
 
     const openExternalFallback = () => {
       try {
         const a = document.createElement('a');
-        a.href = downloadUrl;
+        a.href = downloadUrl || releaseUrl;
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
         document.body.appendChild(a);
         a.click();
         a.remove();
       } catch {
-        location.href = downloadUrl;
+        location.href = downloadUrl || releaseUrl;
       }
     };
-
-    const apkUpdater = platform === 'android' && cap && cap.Plugins ? cap.Plugins.ApkUpdater : null;
-    const hasNativeUpdater = !!(apkUpdater && typeof apkUpdater.downloadAndInstall === 'function');
 
     if (hasNativeUpdater && !androidUpdaterListenerAttached && typeof apkUpdater.addListener === 'function') {
       androidUpdaterListenerAttached = true;
@@ -3413,8 +3525,9 @@ async function checkMobileAppUpdate() {
       });
     }
 
+    const canAutoInstall = hasNativeUpdater && hasPlatformAsset;
     el.updateBtn.textContent = `Update v${latestVersion}`;
-    el.updateBtn.title = hasNativeUpdater
+    el.updateBtn.title = canAutoInstall
       ? `Download & install WarpDrop v${latestVersion}`
       : `Download WarpDrop v${latestVersion}`;
     el.updateBtn.classList.remove('hidden');
@@ -3422,7 +3535,7 @@ async function checkMobileAppUpdate() {
 
     let busyAndroidUpdate = false;
     el.updateBtn.onclick = async () => {
-      if (!hasNativeUpdater) {
+      if (!canAutoInstall) {
         openExternalFallback();
         return;
       }
@@ -3457,9 +3570,15 @@ async function checkMobileAppUpdate() {
         openExternalFallback();
       }
     };
-    showToast(`New version available: v${latestVersion}`, 4000);
+
+    if (manual || lastNotifiedMobileVersion !== latestVersion) {
+      lastNotifiedMobileVersion = latestVersion;
+      showToast(`New version available: v${latestVersion}`, 4000);
+    }
   } catch {
-    // offline or rate-limited
+    if (manual) showToast('Could not check updates — check internet', 2500);
+  } finally {
+    mobileUpdateCheckInFlight = false;
   }
 }
 

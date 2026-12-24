@@ -260,15 +260,20 @@ export default {
     if (url.pathname === '/api/latest-release') {
       const corsHeaders = {
         'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': '*',
         'Content-Type': 'application/json; charset=utf-8'
       };
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: corsHeaders });
+      }
       try {
         const ghRes = await fetch('https://api.github.com/repos/Minta1234/WarpDrop/releases/latest', {
           headers: {
             'User-Agent': 'WarpDrop-Worker',
             Accept: 'application/vnd.github+json'
           },
-          cf: { cacheTtl: 300, cacheEverything: true }
+          cf: { cacheTtl: 30, cacheEverything: true }
         });
         if (!ghRes.ok) {
           return new Response(JSON.stringify({ ok: false, status: ghRes.status }), {
@@ -293,7 +298,7 @@ export default {
             status: 200,
             headers: {
               ...corsHeaders,
-              'Cache-Control': 'public, max-age=180'
+              'Cache-Control': 'no-store, max-age=0'
             }
           }
         );

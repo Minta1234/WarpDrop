@@ -1,0 +1,125 @@
+name: Auto Release Completed Artifacts on Stop/Cancel
+
+on:
+  workflow_run:
+    workflows: ["Build Desktop & Mobile Apps"]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: warpdrop-release
+  cancel-in-progress: false
+
+jobs:
+  release-partial:
+    name: Tag & Release Completed Artifacts
+    if: >-
+      github.event.workflow_run.conclusion == 'cancelled' &&
+      (
+        github.event.workflow_run.head_branch == 'main' ||
+        startsWith(github.event.workflow_run.head_branch, 'v')
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download completed artifacts & publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.expired == false) | .name')
+          if [[ -z "$artifacts" ]]; then
+            echo "No completed artifacts were uploaded before workflow stopped; skipping release."
+            exit 0
+          fi
+          echo "Found completed artifacts:"
+          echo "$artifacts"
+
+          rm -rf release-assets publish-assets
+          mkdir -p release-assets publish-assets
+          gh run download "$RUN_ID" -D release-assets
+          find release-assets -type f \( \
+            -name '*.exe' -o \
+            -name '*.AppImage' -o \
+            -name '*.deb' -o \
+            -name '*.dmg' -o \
+            -name '*.zip' -o \
+            -name '*.tar.gz' -o \
+            -name '*.apk' -o \
+            -name '*.ipa' \
+          \) -exec cp -f {} publish-assets/ \;
+
+          count=$(find publish-assets -maxdepth 1 -type f | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "No release binaries found in completed artifacts; skipping release."
+            exit 0
+          fi
+          echo "Collected release binaries:"
+          ls -lh publish-assets/
+
+          TAG=""
+          if [[ "$HEAD_BRANCH" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+            TAG="$HEAD_BRANCH"
+          else
+            for f in publish-assets/*; do
+              base=$(basename "$f")
+              if [[ "$base" =~ WarpDrop-([0-9]+[.][0-9]+[.][0-9]+)- ]]; then
+                TAG="v${BASH_REMATCH[1]}"
+                break
+              fi
+            done
+          fi
+
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "$HEAD_SHA"
+
+          if [[ -z "$TAG" ]]; then
+            pkg_ver=$(git show "$HEAD_SHA:package.json" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(String(d.version||'').replace(/^v/,''));")
+            remote_tags=$(git ls-remote --tags --refs origin 'refs/tags/v*' | awk '{print $2}' | sed 's|^refs/tags/||' | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' || true)
+            released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name' | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' || true)
+            all_tags=$(printf '%s\n%s\n' "$remote_tags" "$released" | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' | sort -uV || true)
+            latest=$(printf '%s\n' "$all_tags" | tail -n 1 || true)
+            latest=${latest:-v0.0.0}
+            existing=$(git ls-remote --tags --refs origin 'refs/tags/v*' | awk -v sha="$HEAD_SHA" '$1 == sha {sub(/^refs\/tags\//, "", $2); print $2}' | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+' | sort -V | tail -n 1 || true)
+            if [[ -n "$existing" ]] && ! grep -Fxq "$existing" <<< "$released"; then
+              TAG="$existing"
+            else
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              patch=$((patch + 1))
+              if (( patch >= 100 )); then minor=$((minor + 1)); patch=0; fi
+              next_ver="${major}.${minor}.${patch}"
+              if [[ "$pkg_ver" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+                picked=$(printf '%s\n%s\n' "$next_ver" "$pkg_ver" | sort -V | tail -n 1)
+              else
+                picked="$next_ver"
+              fi
+              TAG="v${picked}"
+            fi
+          fi
+
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]] || { echo "Invalid tag: $TAG"; exit 1; }
+          echo "Publishing completed artifacts under tag $TAG ($HEAD_SHA)"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists on origin."
+          else
+            git push origin "$HEAD_SHA:refs/tags/$TAG"
+            echo "Created tag $TAG on $HEAD_SHA"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading completed assets..."
+            gh release upload "$TAG" publish-assets/* --clobber
+          else
+            gh release create "$TAG" \
+              --target "$HEAD_SHA" \
+              --title "$TAG" \
+              --generate-notes \
+              publish-assets/*
+          fi

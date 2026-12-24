@@ -2,6 +2,7 @@ package com.minta1234.WarpDrop;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
@@ -14,12 +15,18 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -30,6 +37,135 @@ public class ApkUpdaterPlugin extends Plugin {
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private volatile String lastDownloadedUrl = null;
+
+    @PluginMethod
+    public void checkForUpdate(PluginCall call) {
+        Context context = getContext();
+        executor.execute(() -> {
+            try {
+                String currentVersion = "0.0.0";
+                try {
+                    PackageInfo pInfo = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+                    if (pInfo.versionName != null && !pInfo.versionName.trim().isEmpty()) {
+                        currentVersion = pInfo.versionName.replaceFirst("^[vV]", "").trim();
+                    }
+                } catch (Exception ignored) {}
+
+                String[] endpoints = new String[] {
+                        "https://api.github.com/repos/Minta1234/WarpDrop/releases/latest",
+                        "https://warpdrop.minta1234.com/api/latest-release?t=" + System.currentTimeMillis()
+                };
+
+                String bestVersion = "";
+                String bestDownloadUrl = "";
+                String bestReleaseUrl = "";
+
+                for (String endpoint : endpoints) {
+                    JSONObject json = fetchJsonNoCache(endpoint);
+                    if (json == null) continue;
+                    String tagName = json.optString("tag_name", "").replaceFirst("^[vV]", "").trim();
+                    if (tagName.isEmpty()) continue;
+
+                    String apkUrl = "";
+                    JSONArray assets = json.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject asset = assets.optJSONObject(i);
+                            if (asset == null) continue;
+                            String name = asset.optString("name", "");
+                            String url = asset.optString("browser_download_url", "");
+                            if (name.toLowerCase().endsWith(".apk") && url.startsWith("https://")) {
+                                apkUrl = url;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (apkUrl.isEmpty()) continue;
+                    if (bestVersion.isEmpty() || compareSemver(tagName, bestVersion) > 0) {
+                        bestVersion = tagName;
+                        bestDownloadUrl = apkUrl;
+                        bestReleaseUrl = json.optString("html_url", "https://github.com/Minta1234/WarpDrop/releases/latest");
+                    }
+                }
+
+                JSObject res = new JSObject();
+                if (bestVersion.isEmpty()) {
+                    res.put("ok", false);
+                    res.put("currentVersion", currentVersion);
+                    res.put("error", "Unable to fetch latest release with APK asset");
+                    call.resolve(res);
+                    return;
+                }
+
+                res.put("ok", true);
+                res.put("currentVersion", currentVersion);
+                res.put("latestVersion", bestVersion);
+                res.put("hasUpdate", compareSemver(bestVersion, currentVersion) > 0);
+                res.put("downloadUrl", bestDownloadUrl);
+                res.put("releaseUrl", bestReleaseUrl);
+                call.resolve(res);
+            } catch (Exception e) {
+                JSObject res = new JSObject();
+                res.put("ok", false);
+                res.put("error", e.getMessage() != null ? e.getMessage() : "Update check failed");
+                call.resolve(res);
+            }
+        });
+    }
+
+    private JSONObject fetchJsonNoCache(String endpoint) {
+        HttpURLConnection conn = null;
+        BufferedReader reader = null;
+        try {
+            URL url = new URL(endpoint);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setUseCaches(false);
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("User-Agent", "WarpDrop-Android-Updater");
+            conn.setRequestProperty("Accept", "application/vnd.github+json");
+            conn.setRequestProperty("Cache-Control", "no-cache, no-store");
+            conn.setRequestProperty("Pragma", "no-cache");
+            conn.connect();
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) return null;
+            reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            return new JSONObject(sb.toString());
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (reader != null) {
+                try { reader.close(); } catch (Exception ignored) {}
+            }
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private int compareSemver(String a, String b) {
+        String[] pa = (a == null ? "" : a.replaceFirst("^[vV]", "")).split("\\.");
+        String[] pb = (b == null ? "" : b.replaceFirst("^[vV]", "")).split("\\.");
+        int len = Math.max(pa.length, pb.length);
+        for (int i = 0; i < len; i++) {
+            int va = 0;
+            int vb = 0;
+            if (i < pa.length) {
+                try { va = Integer.parseInt(pa[i].replaceAll("[^0-9].*$", "")); } catch (Exception ignored) {}
+            }
+            if (i < pb.length) {
+                try { vb = Integer.parseInt(pb[i].replaceAll("[^0-9].*$", "")); } catch (Exception ignored) {}
+            }
+            if (va != vb) return Integer.compare(va, vb);
+        }
+        return 0;
+    }
 
     @PluginMethod
     public void downloadAndInstall(PluginCall call) {
@@ -139,6 +275,7 @@ public class ApkUpdaterPlugin extends Plugin {
         for (int i = 0; i <= MAX_REDIRECTS; i++) {
             URL url = new URL(currentUrl);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setUseCaches(false);
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
