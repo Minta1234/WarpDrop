@@ -1083,7 +1083,7 @@ function addPeer(info, isInitiator) {
         resolve();
       }
     };
-    setTimeout(() => entry.resolvePqReady(), 1500);
+    setTimeout(() => entry.resolvePqReady(), 10000);
   });
 
   // Start Post-Quantum Hybrid KEM handshake (ML-KEM-768 + X25519 -> HKDF-SHA-256 -> AES-256-GCM)
@@ -1225,6 +1225,7 @@ function attachDataChannel(entry, dc) {
   };
 
   dc.onmessage = (ev) => {
+    if (state.peers.get(entry.id) !== entry || entry.dc !== dc) return;
     if (ev.data instanceof ArrayBuffer) {
       handlePeerBinaryChunk(entry.id, ev.data);
     } else if (typeof ev.data === 'string') {
@@ -1342,6 +1343,12 @@ async function handleSignal(fromId, data) {
 }
 
 function cleanupPeer(entry) {
+  for (const [id, pending] of pendingReceipts) {
+    if (pending.remaining.has(entry)) finishReceipt(id, 'Delivery unconfirmed — disconnected');
+  }
+  for (const [id, incoming] of entry.incomingChunks) {
+    discardIncoming(entry, id, incoming, 'Disconnected', false);
+  }
   clearTimeout(entry.relayTimer);
   if (entry.probeTimer) {
     clearTimeout(entry.probeTimer);
@@ -1392,11 +1399,16 @@ function waitForPeerPq(entry) {
 function enqueuePeerRx(fromId, fn) {
   const peer = state.peers.get(fromId);
   if (!peer) return;
-  peer.rxChain = peer.rxChain.then(fn).catch(() => {});
+  peer.rxChain = peer.rxChain.then(() => state.peers.get(fromId) === peer && fn()).catch(error => {
+    console.error('Transfer processing failed', error);
+    showToast('Could not process incoming data. Please retry.');
+  });
 }
 
 function sendRawControl(entry, msg, options = {}) {
-  if (!options.forceWs && canUseP2P(entry)) {
+  if (options.route) checkRoute(options.route);
+  else if (state.peers.get(entry.id) !== entry) return;
+  if (options.route ? options.route.useP2p : !options.forceWs && canUseP2P(entry)) {
     entry.dc.send(JSON.stringify(msg));
   } else {
     sendWs({ type: 'relay-msg', target: entry.id, data: msg });
@@ -1410,7 +1422,8 @@ async function sendControl(entry, msg, options = {}) {
       const ivAndCt = await entry.pqSession.encryptBytes(plaintext, 'WarpDrop-Ctrl-v1');
       sendRawControl(entry, { type: 'pq-enc', payload: bytesToB64(ivAndCt) }, options);
       return;
-    } catch {
+    } catch (error) {
+      if (options.route) throw error;
       // session destroyed or unavailable
       return;
     }
@@ -1437,7 +1450,7 @@ function decodeBinaryPacket(arrayBuffer) {
 }
 
 function sendRelayBinary(targetPeerId, transferId, chunkBuffer) {
-  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) throw new Error('Relay disconnected');
   const header = new TextEncoder().encode(JSON.stringify({ to: targetPeerId, id: transferId }));
   const out = new Uint8Array(2 + header.length + chunkBuffer.byteLength);
   out[0] = (header.length >> 8) & 0xff;
@@ -1480,17 +1493,61 @@ function enqueueFiles(fileList) {
     showToast('No other devices connected in this room');
     return;
   }
-  for (const file of files) state.sendQueue.push(file);
+  const peers = Array.from(state.peers.values());
+  for (const file of files) state.sendQueue.push({ file, peers, id: generateRoomCode(24) });
   processSendQueue();
+}
+
+const pendingReceipts = new Map();
+
+function finishReceipt(id, errorMsg) {
+  const pending = pendingReceipts.get(id);
+  if (pending) clearTimeout(pending.timer);
+  pendingReceipts.delete(id);
+  const item = state.transfers.get(id);
+  if (!item) return;
+  item.status = errorMsg ? 'error' : 'done';
+  item.errorMsg = errorMsg;
+  if (!errorMsg) item.progress = 100;
+  updateFeedItem(item);
+}
+
+function checkRoute(route) {
+  const { peer, dc, ws, session } = route;
+  if (state.peers.get(peer.id) !== peer || peer.pqSession !== session ||
+      (route.useP2p ? peer.dc !== dc || !isP2POpen(peer)
+                    : !ws || state.ws !== ws || ws.readyState !== WebSocket.OPEN)) {
+    throw new Error('Connection changed during transfer');
+  }
 }
 
 async function processSendQueue() {
   if (state.sending) return;
   state.sending = true;
-  while (state.sendQueue.length > 0) {
-    await sendFileToAllPeers(state.sendQueue.shift());
+  try {
+    while (state.sendQueue.length) {
+      const job = state.sendQueue.shift();
+      try {
+        await sendFileToAllPeers(job);
+      } catch (error) {
+        console.error('File transfer failed', error);
+        if (!state.transfers.has(job.id)) {
+          showToast(error.message || 'Could not start transfer');
+          continue;
+        }
+        finishReceipt(job.id, 'Transfer interrupted');
+        for (const peer of job.peers) {
+          if (state.peers.get(peer.id) === peer && peer.pqSession) {
+            sendControl(peer, { type: 'file-cancel', id: job.id })
+              .catch(error => console.warn('Could not cancel transfer', error));
+          }
+        }
+        showToast('File transfer interrupted');
+      }
+    }
+  } finally {
+    state.sending = false;
   }
-  state.sending = false;
 }
 
 function waitForDcDrain(dc) {
@@ -1529,20 +1586,20 @@ function waitForWsDrain(maxWaitMs = 2000) {
   });
 }
 
-async function sendFileToAllPeers(file) {
-  const peers = Array.from(state.peers.values());
-  if (!peers.length) return;
-
+async function sendFileToAllPeers({ file, peers, id: transferId }) {
   await Promise.all(
     peers.map((p) => Promise.all([waitForPeerPq(p), p.probePromise || Promise.resolve()]))
   );
 
+  if (peers.some(peer => !peer.pqSession)) {
+    throw new Error('Encrypted connection unavailable. Rejoin the room and retry.');
+  }
+
   // Lock transport per peer for the whole file so chunks never mix UDP/TCP order
-  const peerRoutes = peers.map((p) => ({ peer: p, useP2p: canUseP2P(p) }));
+  const peerRoutes = peers.map((p) => ({ peer: p, useP2p: canUseP2P(p), dc: p.dc, ws: state.ws, session: p.pqSession }));
   const usesAnyP2p = peerRoutes.some((r) => r.useP2p);
   const chunkSize = usesAnyP2p ? P2P_CHUNK_SIZE : RELAY_CHUNK_SIZE;
 
-  const transferId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   const isImage = file.type.startsWith('image/');
   const startTime = performance.now();
   const baseTransport = peerRoutes.every((r) => r.useP2p) ? 'P2P' : 'Relay';
@@ -1575,7 +1632,7 @@ async function sendFileToAllPeers(file) {
         mime: item.mime,
         pq: Boolean(r.peer.pqSession)
       },
-      { forceWs: !r.useP2p }
+      { route: r }
     );
   }
 
@@ -1586,6 +1643,7 @@ async function sendFileToAllPeers(file) {
   while (offset < file.size) {
     const batchSlice = file.slice(offset, Math.min(file.size, offset + DISK_READ_BATCH));
     const batchBuf = await batchSlice.arrayBuffer();
+    if (!batchBuf.byteLength) throw new Error('Unexpected end of file');
     const batchBytes = new Uint8Array(batchBuf);
 
     for (let subOff = 0; subOff < batchBytes.byteLength; subOff += chunkSize) {
@@ -1594,6 +1652,7 @@ async function sendFileToAllPeers(file) {
       const aad = `${transferId}:${chunkSeq}`;
 
       for (const r of peerRoutes) {
+        checkRoute(r);
         const p = r.peer;
         let outBuf;
         if (p.pqSession) {
@@ -1602,11 +1661,13 @@ async function sendFileToAllPeers(file) {
         } else {
           outBuf = batchBuf.slice(subOff, subEnd);
         }
-        if (r.useP2p && isP2POpen(p)) {
-          await waitForDcDrain(p.dc);
+        if (r.useP2p) {
+          await waitForDcDrain(r.dc);
+          checkRoute(r);
           p.dc.send(encodeBinaryPacket(transferId, outBuf));
         } else {
           await waitForWsDrain();
+          checkRoute(r);
           sendRelayBinary(p.id, transferId, outBuf);
         }
       }
@@ -1616,7 +1677,7 @@ async function sendFileToAllPeers(file) {
       const now = performance.now();
       if (now - lastUiUpdate > 60 || offset >= file.size) {
         const elapsedSec = Math.max(0.001, (now - startTime) / 1000);
-        item.progress = file.size > 0 ? Math.min(100, (offset / file.size) * 100) : 100;
+        item.progress = file.size > 0 ? Math.min(99, (offset / file.size) * 100) : 100;
         item.speedBps = offset / elapsedSec;
         updateFeedItem(item);
         lastUiUpdate = now;
@@ -1624,6 +1685,8 @@ async function sendFileToAllPeers(file) {
     }
   }
 
+  const pending = { remaining: new Set(peers), timer: null };
+  pendingReceipts.set(transferId, pending);
   for (const r of peerRoutes) {
     if (!r.useP2p) {
       await waitForWsDrain();
@@ -1637,15 +1700,17 @@ async function sendFileToAllPeers(file) {
         totalChunks: chunkSeq,
         totalBytes: file.size
       },
-      { forceWs: !r.useP2p }
+      { route: r }
     );
   }
 
   const totalSec = Math.max(0.001, (performance.now() - startTime) / 1000);
   const avgSpeedBps = file.size / totalSec;
-  item.progress = 100;
+  if (pendingReceipts.has(transferId)) {
+    item.status = 'confirming';
+    pending.timer = setTimeout(() => finishReceipt(transferId, 'Delivery unconfirmed'), 60000);
+  }
   item.speedBps = avgSpeedBps;
-  item.status = 'done';
   updateFeedItem(item);
 
   // Auto-fallback watchdog: if VPN throttles WebRTC UDP (< 90 KB/s), switch future files to fast TCP Relay
@@ -1749,24 +1814,34 @@ async function cleanupOpfsTemp() {
   }
 }
 
-async function handleControlMessage(fromId, msg) {
+async function handleControlMessage(fromId, msg, verified = false) {
   const peer = state.peers.get(fromId);
   if (!msg || !msg.type) return;
 
   if (msg.type === 'pq-enc') {
-    if (!peer || !peer.pqSession || typeof msg.payload !== 'string') {
-      showToast('Encrypted message rejected — missing PQ session');
+    if (!peer || typeof msg.payload !== 'string') return;
+    // WebRTC may deliver the first packet before the WebSocket handshake completes.
+    if (!peer.pqSession) await waitForPeerPq(peer);
+    if (state.peers.get(fromId) !== peer) return;
+    const session = peer.pqSession;
+    if (!session) {
+      showToast('Encrypted connection unavailable. Rejoin the room and retry.');
       return;
     }
+    let inner;
     try {
-      const plainBytes = await peer.pqSession.decryptBytes(b64ToBytes(msg.payload), 'WarpDrop-Ctrl-v1');
-      const inner = JSON.parse(new TextDecoder().decode(plainBytes));
-      if (inner && inner.type && inner.type !== 'pq-enc') {
-        inner._pqVerified = true;
-        await handleControlMessage(fromId, inner);
+      const plainBytes = await session.decryptBytes(b64ToBytes(msg.payload), 'WarpDrop-Ctrl-v1');
+      inner = JSON.parse(new TextDecoder().decode(plainBytes));
+    } catch (error) {
+      if (state.peers.get(fromId) === peer && peer.pqSession === session) {
+        console.warn('Encrypted control verification failed', error.name);
+        showToast('Could not verify encrypted message. Reconnect and retry.');
       }
-    } catch {
-      showToast('Blocked tampered encrypted message');
+      return;
+    }
+    if (state.peers.get(fromId) !== peer || peer.pqSession !== session) return;
+    if (inner?.type && inner.type !== 'pq-enc') {
+      await handleControlMessage(fromId, inner, true);
     }
     return;
   }
@@ -1803,13 +1878,32 @@ async function handleControlMessage(fromId, msg) {
       text: msg.text || '',
       peerName: (peer && peer.name) || msg.sender || 'Peer',
       status: 'done',
-      transport: msg._pqVerified ? `PQ • ${baseTransport}` : baseTransport
+      transport: verified ? `PQ • ${baseTransport}` : baseTransport
     });
     showToast(`Message from ${(peer && peer.name) || 'peer'}`);
     return;
   }
 
+  if (msg.type === 'file-cancel' && peer) {
+    const incoming = peer.incomingChunks.get(msg.id);
+    if (incoming && (!incoming.meta.pq || verified)) {
+      await discardIncoming(peer, msg.id, incoming, 'Sender cancelled transfer', false);
+    }
+    return;
+  }
+
+  if (msg.type === 'file-receipt' && peer) {
+    const pending = pendingReceipts.get(msg.id);
+    if (!pending?.remaining.has(peer) || (peer.pqSession && !verified)) return;
+    pending.remaining.delete(peer);
+    if (msg.ok !== true) finishReceipt(msg.id, 'Receiver rejected file');
+    else if (!pending.remaining.size) finishReceipt(msg.id);
+    return;
+  }
+
   if (msg.type === 'file-start' && peer) {
+    if (Boolean(msg.pq) !== verified || (peer.pqSession && !verified)) return;
+    if (!Number.isSafeInteger(msg.size) || msg.size < 0) return;
     const useOpfs = (msg.size || 0) >= OPFS_THRESHOLD_BYTES &&
       Boolean(navigator.storage && typeof navigator.storage.getDirectory === 'function');
     const incoming = {
@@ -1826,7 +1920,6 @@ async function handleControlMessage(fromId, msg) {
       opfs: null,
       opfsReady: null,
       processChain: Promise.resolve(),
-      writeChain: Promise.resolve(),
       opfsFailed: false
     };
     if (useOpfs) {
@@ -1855,7 +1948,7 @@ async function handleControlMessage(fromId, msg) {
       url: null,
       opfsName: null,
       peerName: peer.name,
-      transport: msg.pq || msg._pqVerified ? `PQ • ${baseTransport}` : baseTransport
+      transport: msg.pq || verified ? `PQ • ${baseTransport}` : baseTransport
     });
     // Replay any cross-transport chunks that arrived before file-start finished decrypting
     const early = peer.earlyChunks && peer.earlyChunks.get(msg.id);
@@ -1870,6 +1963,7 @@ async function handleControlMessage(fromId, msg) {
   }
 
   if (msg.type === 'file-end' && peer) {
+    if (peer.incomingChunks.get(msg.id)?.meta.pq && !verified) return;
     // Do NOT await inside peer.rxChain so any late cross-transport chunks can drain without deadlock
     finalizeIncomingFile(peer, msg.id, msg);
   }
@@ -1916,7 +2010,7 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
     }
     return;
   }
-  if (incoming.integrityFailed) return;
+  if (incoming.integrityFailed || incoming.finalizing) return;
 
   const seq = incoming.chunkSeq++;
   incoming.lastChunkTime = performance.now();
@@ -1932,30 +2026,29 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
       }
       try {
         plainChunk = await peer.pqSession.decryptBytes(rawCopy, `${transferId}:${seq}`);
-      } catch {
+      } catch (error) {
+        if (incoming.discarded) return;
+        console.warn('Encrypted chunk verification failed', error.name);
+        incoming.verificationFailed = true;
         incoming.integrityFailed = true;
         return;
       }
     }
 
-    if (incoming.useOpfs && !incoming.opfsFailed) {
-      incoming.writeChain = incoming.writeChain.then(async () => {
-        if (incoming.integrityFailed) return;
-        const writer = incoming.opfs || (incoming.opfsReady ? await incoming.opfsReady : null);
-        if (!writer || !writer.writable) {
-          incoming.useOpfs = false;
-          incoming.opfsFailed = true;
-          incoming.parts.push(plainChunk);
-          return;
-        }
-        try {
-          await writer.writable.write(plainChunk);
-        } catch {
-          incoming.useOpfs = false;
-          incoming.opfsFailed = true;
-          incoming.parts.push(plainChunk);
-        }
-      });
+    if (incoming.received + plainChunk.byteLength > incoming.meta.size) {
+      incoming.integrityFailed = true;
+      return;
+    }
+    if (incoming.useOpfs) await incoming.opfsReady;
+    if (incoming.useOpfs) {
+      try {
+        await incoming.opfs.writable.write(plainChunk);
+      } catch (error) {
+        console.error('Temporary file write failed', error);
+        incoming.opfsFailed = true;
+        incoming.integrityFailed = true;
+        return;
+      }
     } else {
       incoming.parts.push(plainChunk);
     }
@@ -1974,6 +2067,30 @@ function receiveFileChunk(fromId, transferId, chunkUint8) {
     }
   });
   notifyIncomingWaiters(incoming);
+}
+
+async function discardIncoming(peer, id, incoming, reason, notify = true) {
+  if (incoming.discarded) return;
+  incoming.discarded = true;
+  incoming.integrityFailed = true;
+  peer.incomingChunks.delete(id);
+  incoming.parts = [];
+  const item = state.transfers.get(id);
+  if (item) {
+    item.status = 'error';
+    item.errorMsg = reason;
+    updateFeedItem(item);
+  }
+  if (notify && state.peers.get(peer.id) === peer) {
+    sendControl(peer, { type: 'file-receipt', id, ok: false })
+      .catch(error => console.warn('Could not report transfer failure', error));
+  }
+  await incoming.opfsReady;
+  if (incoming.opfs) {
+    try { await incoming.opfs.writable.abort(); }
+    catch (error) { console.warn('Temporary writer already closed', error); }
+    await removeOpfsEntry(incoming.opfs.name);
+  }
 }
 
 async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
@@ -1998,56 +2115,47 @@ async function finalizeIncomingFile(peer, transferId, endMeta = {}) {
   }
 
   if (peer.incomingChunks.get(transferId) !== incoming) return;
-  peer.incomingChunks.delete(transferId);
+  if (incoming.finalizing) return;
+  incoming.finalizing = true;
 
   if (incoming.opfsReady) {
     await incoming.opfsReady;
   }
   await incoming.processChain;
-  await incoming.writeChain;
+  if (incoming.discarded) return;
 
   const isPq = Boolean(incoming.meta && incoming.meta.pq);
-  const truncated = isPq && (
+  const truncated = incoming.received !== incoming.meta.size || (
     (expectedChunks !== null && incoming.chunkSeq !== expectedChunks) ||
     (expectedBytes !== null && incoming.received !== expectedBytes)
   );
 
   if (incoming.integrityFailed || truncated) {
-    incoming.parts = [];
-    if (incoming.opfs) {
-      try { await incoming.opfs.writable.close(); } catch {}
-      removeOpfsEntry(incoming.opfs.name);
-    }
-    const item = state.transfers.get(transferId);
-    if (item) {
-      item.status = 'error';
-      item.errorMsg = incoming.integrityFailed
-        ? 'Integrity check failed (tampered)'
-        : 'Integrity check failed (truncated)';
-      updateFeedItem(item);
-    }
-    showToast('File rejected — Post-Quantum integrity check failed', 4500);
-    return;
+    return discardIncoming(peer, transferId, incoming,
+      incoming.verificationFailed ? 'Could not verify file. Reconnect and retry.'
+        : incoming.opfsFailed ? 'Storage write failed' : 'Incomplete or invalid file');
   }
 
   let blob;
   let opfsName = null;
-  if (incoming.opfs && incoming.useOpfs && !incoming.opfsFailed) {
-    try {
+  try {
+    if (incoming.opfs) {
       await incoming.opfs.writable.close();
       blob = await incoming.opfs.handle.getFile();
       opfsName = incoming.opfs.name;
-      incoming.parts = [];
-    } catch {
+    } else {
       blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
-      incoming.parts = [];
-      removeOpfsEntry(incoming.opfs.name);
     }
-  } else {
-    blob = new Blob(incoming.parts, { type: incoming.meta.mime || 'application/octet-stream' });
     incoming.parts = [];
+    if (blob.size !== incoming.meta.size) throw new Error('Stored file size mismatch');
+  } catch (error) {
+    console.error('File finalization failed', error);
+    return discardIncoming(peer, transferId, incoming, 'Storage error');
   }
-
+  if (incoming.discarded) return;
+  peer.incomingChunks.delete(transferId);
+  sendControl(peer, { type: 'file-receipt', id: transferId, ok: true })
+    .catch(error => console.warn('Could not confirm transfer', error));
   const url = URL.createObjectURL(blob);
   const item = state.transfers.get(transferId);
   if (!item) {
@@ -2406,7 +2514,7 @@ function buildFeedNode(item) {
     ? (item.direction === 'received' ? 'Received' : 'Sent')
     : item.status === 'error'
       ? (item.errorMsg || 'Failed')
-      : `${Math.round(item.progress)}%`;
+      : item.status === 'confirming' ? 'Awaiting confirmation' : `${Math.round(item.progress)}%`;
   sub.textContent = `${formatBytes(item.size)} • ${statusText}${speedText} • ${item.transport}`;
   info.append(name, sub);
 
@@ -2541,6 +2649,14 @@ function switchRoom(newRoom, pushUrl = true, newOrigin = '') {
   }
 
   const changed = clean !== state.room || originChanged;
+  if (changed) {
+    state.sendQueue.length = 0;
+    for (const peer of state.peers.values()) cleanupPeer(peer);
+    state.peers.clear();
+    state.hostId = null;
+    state.wsConnected = false;
+    renderPeers();
+  }
   state.room = clean;
   sessionStorage.setItem('wd_room', clean);
   if (pushUrl && !isNativeApp()) {

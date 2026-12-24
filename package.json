@@ -8,6 +8,7 @@
   },
   "main": "desktop/main.js",
   "scripts": {
+    "test": "node --test tests/transfer.test.cjs",
     "start": "node server.js",
     "dev": "node --watch server.js",
     "public": "node scripts/public.js",
